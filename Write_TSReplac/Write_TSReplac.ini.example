@@ -10,3 +10,5 @@ BuiltinGop=60
 BuiltinThreads=0
 QueueMiB=64
 StopTimeoutSec=60
+; Optional state file for --wait. Disabled by default.
+WriteStateFile=0

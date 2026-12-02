@@ -186,6 +186,7 @@ public:
         return !failed;
     }
     bool healthy() const { return !failed; }
+    bool writesStateFile() const { return config->writeStateFile; }
     DWORD stopTimeout() const { return config->timeout; }
     const std::wstring& path() const { return savePath; }
 private:

@@ -7,7 +7,10 @@
 using namespace tsr;
 
 namespace {
+// Fixed for this recording before worker/watchdog use; never reloaded during finalization.
+bool writeStateFile = false;
 void state(const std::wstring& path, const char* status) {
+    if (!writeStateFile) return;
     const auto target = path + L".state.txt";
     const auto temporary = target + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
     {
@@ -95,6 +98,10 @@ int wmain(int argc, wchar_t** argv) {
                 hasIni = true;
             } else return 3;
         }
+        if (!stateFilesEnabled()) {
+            fwprintf(stderr, L"State file output is disabled. Set [SET] WriteStateFile=1 in \"%ls\" to use --wait.\n", iniPath().c_str());
+            return 5;
+        }
         return waitForRecording(argv[2], seconds * 1000);
     }
     if (argc != 5 || std::wstring(argv[1]) != L"--pipe" || std::wstring(argv[3]) != L"--ini") return 3;
@@ -132,7 +139,14 @@ int wmain(int argc, wchar_t** argv) {
                 started = true;
                 path = writer.path();
                 stopTimeout = writer.stopTimeout();
+                writeStateFile = writer.writesStateFile();
                 DeleteFileW((path + L".failed.txt").c_str());
+                // An overwritten TS must not retain a previous recording's COMPLETED state.
+                if (!writeStateFile && !DeleteFileW((path + L".state.txt").c_str())) {
+                    const auto error = GetLastError();
+                    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                        throw std::runtime_error("remove previous recording state");
+                }
                 state(path, "RECORDING");
                 if (!reply(channel.value, true, path.c_str(), static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t)))) break;
             } else if (p.operation == Data && started && p.bytes) {

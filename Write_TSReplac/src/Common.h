@@ -40,6 +40,9 @@ inline fs::path modulePath() {
     return fs::path(std::wstring(path.data(), n));
 }
 inline fs::path iniPath() { if (!configOverride.empty()) return configOverride; auto path = modulePath(); return path.replace_extension(L".ini"); }
+inline bool stateFilesEnabled() {
+    return GetPrivateProfileIntW(L"SET", L"WriteStateFile", 0, iniPath().c_str()) != 0;
+}
 inline std::wstring readSetting(const wchar_t* key, const wchar_t* fallback) {
     std::vector<wchar_t> value(32768);
     DWORD n = GetPrivateProfileStringW(L"SET", key, fallback, value.data(), static_cast<DWORD>(value.size()), iniPath().c_str());
@@ -95,7 +98,9 @@ struct Config {
     DWORD timeout;
     BuiltinEncoderSettings builtin;
     bool useBuiltin = false;
+    bool writeStateFile = false;
     Config() {
+        writeStateFile = stateFilesEnabled();
         auto encoderPath = readSetting(L"EncoderPath", L"");
         useBuiltin = encoderPath.empty();
         if (!useBuiltin) encoder = resolve(encoderPath);

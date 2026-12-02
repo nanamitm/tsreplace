@@ -138,7 +138,7 @@ void WINAPI Setting(HWND parent) noexcept {
         if (!fs::exists(path)) {
             // Profile APIs recognize UTF-16LE. Preserve non-ASCII executable paths.
             Handle ini(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-            std::wstring text = L"\xFEFF[SET]\r\nHostPath=TSReplacHost.exe\r\nTsreplaceOptions=\r\nEncoderPath=\r\nEncoderOptions=\r\nBuiltinBitrateKbps=4000\r\nBuiltinGop=60\r\nBuiltinThreads=0\r\nQueueMiB=64\r\nStopTimeoutSec=60\r\n";
+            std::wstring text = L"\xFEFF[SET]\r\nHostPath=TSReplacHost.exe\r\nTsreplaceOptions=\r\nEncoderPath=\r\nEncoderOptions=\r\nBuiltinBitrateKbps=4000\r\nBuiltinGop=60\r\nBuiltinThreads=0\r\nQueueMiB=64\r\nStopTimeoutSec=60\r\nWriteStateFile=0\r\n";
             if (ini) writeAll(ini.value, reinterpret_cast<const BYTE*>(text.data()), text.size() * sizeof(wchar_t));
         }
         ShellExecuteW(parent, L"open", L"notepad.exe", quote(path).c_str(), nullptr, SW_SHOWNORMAL);

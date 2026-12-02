@@ -46,7 +46,7 @@ class Api:
 def configure(runtime, **values):
     defaults = dict(HostPath="TSReplacHost.exe", EncoderPath="", EncoderOptions="",
                     TsreplaceOptions="--service 101", BuiltinBitrateKbps=1000,
-                    BuiltinThreads=2, QueueMiB=64, StopTimeoutSec=30)
+                    BuiltinThreads=2, QueueMiB=64, StopTimeoutSec=30, WriteStateFile=1)
     defaults.update(values)
     ini = runtime / "Write_TSReplac.ini"
     ini.write_text("[SET]\n" + "".join(f"{key}={value}\n" for key, value in defaults.items() if value is not None), encoding="utf-16")
@@ -139,6 +139,29 @@ def main():
         wait(host, path)
         validate(args.ffmpeg, source, path)
     print(f"PASS parallel/restart/DeleteCtrl: first stop_ms={stop_ms:.1f}", flush=True)
+    # State files are optional; normal encoding and file finalization must be identical.
+    for value, suffix in ((None, "default-off"), (0, "explicit-off")):
+        configure(runtime, WriteStateFile=value)
+        target = runtime / f"{suffix}.ts"
+        target.unlink(missing_ok=True)
+        control = api.create()
+        assert api.StartSave(control, str(target), 0, 0)
+        assert not Path(str(target) + ".state.txt").exists()
+        api.feed(control, sources[0].read_bytes())
+        assert api.StopSave(control)
+        assert api.DeleteCtrl(control)
+        rejected = subprocess.run([str(host), "--wait", str(target)], capture_output=True, timeout=2)
+        assert rejected.returncode == 5 and b"WriteStateFile=1" in rejected.stderr
+        deadline = time.monotonic() + 40
+        log = Path(str(target) + ".tsreplace.log")
+        while time.monotonic() < deadline:
+            if log.exists() and "StopTiming end:" in log.read_text(errors="replace"): break
+            time.sleep(0.02)
+        else: raise AssertionError("Host did not finish without state output")
+        assert not Path(str(target) + ".state.txt").exists()
+        assert not Path(str(target) + ".failed.txt").exists()
+        validate(args.ffmpeg, sources[0], target)
+        print(f"PASS {suffix}: state file absent, --wait rejected immediately, encoding complete", flush=True)
     # A real external encoder with delayed EOF tests asynchronous completion deterministically.
     replacement = runtime / "replacement.ts"
     run([args.ffmpeg, "-v", "error", "-y", "-copyts", "-i", sources[0], "-map", "0:v:0", "-an",

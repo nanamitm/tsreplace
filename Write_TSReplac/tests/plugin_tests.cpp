@@ -72,7 +72,7 @@ int wmain(int argc, wchar_t** argv) {
             setting(ini, L"TsreplaceOptions", L"--service 101");
             setting(ini, L"QueueMiB", L"64");
             setting(ini, L"StopTimeoutSec", L"30");
-
+            setting(ini, L"WriteStateFile", L"1");
             Api api(dll); ControlGuard guard{api};
             DWORD& id = guard.first; DWORD& second = guard.second;
             check(api.create(&id), "create real pipeline");
@@ -118,7 +118,7 @@ int wmain(int argc, wchar_t** argv) {
         auto ini = dll; ini.replace_extension(L".ini");
         { std::ofstream f(ini, std::ios::binary); f.write("\xff\xfe", 2); }
         setting(ini, L"StopTimeoutSec", L"2");
-
+        setting(ini, L"WriteStateFile", L"1");
         setting(ini, L"BuiltinThreads", L"1");
         std::vector<fs::path> outputs;
         {
@@ -157,7 +157,37 @@ int wmain(int argc, wchar_t** argv) {
             check(waitForHost(host, output) == 1, "empty TS fails asynchronously");
             check(fs::exists(output.native() + L".failed.txt"), "Host failure marker");
         }
-        std::cout << "PASS: ABI, Unicode, duplicate/parallel controls, fast stop, restart, DeleteCtrl, DLL unload, async failure, missing executables, reserved options\n";
+        // Legacy INIs without the key and an explicit zero both disable state output.
+        for (int mode = 0; mode < 2; ++mode) {
+            setting(ini, L"HostPath", L"TSReplacHost.exe");
+            if (mode == 0) check(WritePrivateProfileStringW(L"SET", L"WriteStateFile", nullptr, ini.c_str()) != FALSE, "unset state setting");
+            else setting(ini, L"WriteStateFile", L"0");
+            const auto disabled = root / (mode == 0 ? L"state-default-off.ts" : L"state-explicit-off.ts");
+            const auto stateFile = disabled.native() + L".state.txt";
+            { std::ofstream stale(stateFile); stale << "COMPLETED\n0\n"; }
+            const auto tick = GetTickCount64();
+            check(waitForHost(host, disabled) == 5, "disabled wait fails despite stale COMPLETED state");
+            check(GetTickCount64() - tick < 1000, "disabled wait returns immediately");
+            {
+                Api api(dll); ControlGuard guard{api};
+                check(api.create(&guard.first), "create state-disabled control");
+                check(api.start(guard.first, disabled.c_str(), FALSE, 0), "start without state output");
+                check(!fs::exists(stateFile), "old state cleared at recording start");
+                check(api.stop(guard.first), "stop without state output");
+            }
+            const auto deadline = GetTickCount64() + 10000;
+            bool finished = false;
+            while (GetTickCount64() < deadline) {
+                const auto bytes = load(disabled.native() + L".tsreplace.log");
+                if (std::string(bytes.begin(), bytes.end()).find("StopTiming end:") != std::string::npos) { finished = true; break; }
+                Sleep(10);
+            }
+            check(finished, "Host finishes without a state file");
+            Sleep(25);
+            check(!fs::exists(stateFile), "no state output after finalization/failure");
+            check(fs::exists(disabled.native() + L".failed.txt"), "disabled state preserves failure marker");
+        }
+        std::cout << "PASS: ABI, Unicode, duplicate/parallel controls, fast stop, restart, DeleteCtrl, DLL unload, async failure, missing executables, reserved options, default/explicit state disable and immediate wait rejection\n";
         // Leave diagnostics in the temporary folder for failed Windows CI investigation.
         return 0;
     } catch (const std::exception& e) {
