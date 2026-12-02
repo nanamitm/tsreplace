@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - 'Write_TSReplac/**'
+      - 'app/**'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
     paths:
       - 'Write_TSReplac/**'
+      - 'app/**'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
 
@@ -23,14 +25,24 @@ jobs:
         architecture: [x64, x86]
     steps:
       - uses: actions/checkout@v4
+      - name: Build static FFmpeg and OpenH264
+        shell: pwsh
+        run: ./Write_TSReplac/prepare-ffmpeg.ps1 -Architecture ${{ matrix.architecture }} -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
       - name: Build and test plugin ABI and processes
         shell: pwsh
         run: ./Write_TSReplac/build.ps1 -Architecture ${{ matrix.architecture }}
+      - name: Package corresponding sources
+        shell: pwsh
+        run: python Write_TSReplac/package_sources.py --vcpkg-root $env:VCPKG_INSTALLATION_ROOT --output work/Write_TSReplac-sources.zip
       - uses: actions/upload-artifact@v4
         with:
           name: Write_TSReplac-${{ matrix.architecture }}
           path: |
             Write_TSReplac/build/${{ matrix.architecture }}/Release/Write_TSReplac.dll
+            Write_TSReplac/build/${{ matrix.architecture }}/Release/TSReplacHost.exe
             Write_TSReplac/Write_TSReplac.ini.example
             Write_TSReplac/README.md
             Write_TSReplac/LICENSE
+            work/Write_TSReplac-sources.zip
+            work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/ffmpeg/copyright
+            work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/openh264/copyright

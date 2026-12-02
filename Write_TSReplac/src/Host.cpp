@@ -1,0 +1,163 @@
+#include "HostPipeline.h"
+#include "HostProtocol.h"
+#include <fstream>
+#include <iostream>
+#include <sstream>
+
+using namespace tsr;
+
+namespace {
+void state(const std::wstring& path, const char* status) {
+    const auto target = path + L".state.txt";
+    const auto temporary = target + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    {
+        std::ofstream file(fs::path(temporary), std::ios::binary | std::ios::trunc);
+        file << status << "\n" << GetCurrentProcessId() << "\n";
+        file.close();
+        if (!file) throw std::runtime_error("write recording state");
+    }
+    for (int attempt = 0; ; ++attempt) {
+        if (MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
+        if (GetLastError() != ERROR_SHARING_VIOLATION || attempt >= 100) throw std::runtime_error("publish recording state");
+        Sleep(10);
+    }
+}
+void failure(const std::wstring& path) noexcept {
+    try {
+        std::ofstream file(fs::path(path + L".failed.txt"), std::ios::binary | std::ios::trunc);
+        file << "Recording did not finish successfully. See .tsreplace.log and .core.log.\r\n";
+        file.close();
+        state(path, "FAILED");
+    } catch (...) {}
+}
+bool reply(HANDLE pipe, bool ok, const void* payload = nullptr, DWORD size = 0) {
+    Packet p; p.operation = ok ? 0 : 1; p.bytes = size;
+    return blockingTransfer(pipe, &p, sizeof(p), true) &&
+        (!size || blockingTransfer(pipe, const_cast<void*>(payload), size, true));
+}
+int waitForRecording(const wchar_t* filename, DWORD timeout) {
+    const auto deadline = GetTickCount64() + timeout;
+    while (GetTickCount64() < deadline) {
+        Handle file(CreateFileW((std::wstring(filename) + L".state.txt").c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+        char buffer[128]{};
+        DWORD bytes = 0;
+        if (file) ReadFile(file.value, buffer, sizeof(buffer) - 1, &bytes, nullptr);
+        file.reset();
+        std::istringstream contents(std::string(buffer, bytes));
+        std::string status;
+        DWORD pid = 0;
+        if (contents >> status >> pid) {
+            if (status == "COMPLETED") return 0;
+            if (status == "FAILED") return 1;
+            Handle host(OpenProcess(SYNCHRONIZE, FALSE, pid));
+            if (host && WaitForSingleObject(host.value, 0) == WAIT_OBJECT_0) return 1;
+            if (!host && GetLastError() == ERROR_INVALID_PARAMETER) return 1;
+        }
+        Sleep(50);
+    }
+    return 2;
+}
+struct Watchdog {
+    Handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    std::thread thread;
+    Watchdog(const std::wstring& path, DWORD timeout) {
+        if (!done) throw std::runtime_error("create watchdog event");
+        thread = std::thread([path, timeout, event = done.value] {
+            if (WaitForSingleObject(event, timeout) != WAIT_OBJECT_0) {
+                failure(path);
+                TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT);
+            }
+        });
+    }
+    ~Watchdog() { SetEvent(done.value); if (thread.joinable()) thread.join(); }
+};
+}
+
+int wmain(int argc, wchar_t** argv) {
+    moduleHandle = GetModuleHandleW(nullptr);
+    if (argc >= 3 && std::wstring(argv[1]) == L"--wait") {
+        DWORD seconds = 600;
+        // The CLI defaults to the Write DLL's INI rather than TSReplacHost.ini.
+        configOverride = modulePath().parent_path() / L"Write_TSReplac.ini";
+        bool hasTimeout = false, hasIni = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::wstring option(argv[i]);
+            if (i + 1 >= argc) return 3;
+            if (option == L"--timeout" && !hasTimeout) {
+                wchar_t* end = nullptr;
+                const auto number = wcstoul(argv[++i], &end, 10);
+                if (!number || !end || *end || number > 86400) return 3;
+                seconds = number;
+                hasTimeout = true;
+            } else if (option == L"--ini" && !hasIni) {
+                configOverride = fs::absolute(argv[++i]);
+                hasIni = true;
+            } else return 3;
+        }
+        return waitForRecording(argv[2], seconds * 1000);
+    }
+    if (argc != 5 || std::wstring(argv[1]) != L"--pipe" || std::wstring(argv[3]) != L"--ini") return 3;
+    configOverride = argv[4];
+    // A Host is dedicated to one recording. Its descendants inherit this job;
+    // unloading the Write DLL never closes the job or kills a finishing recording.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job, GetCurrentProcess())) return 4;
+    // Keep the job handle until process exit. Closing it here would kill this Host.
+    Handle channel(CreateFileW(argv[2], GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+    if (!channel) return 4;
+    std::wstring path;
+    std::unique_ptr<Writer> owner;
+    try {
+        owner = std::make_unique<Writer>();
+        auto& writer = *owner;
+        bool started = false, acceptedFinish = false;
+        DWORD stopTimeout = 60000;
+        for (;;) {
+            Packet p;
+            if (!blockingTransfer(channel.value, &p, sizeof(p), false)) break;
+            if (!valid(p)) break;
+            std::vector<BYTE> body(p.bytes);
+            if (p.bytes && !blockingTransfer(channel.value, body.data(), p.bytes, false)) break;
+            if (p.operation == Start && !started && p.bytes >= 8 && p.bytes % sizeof(wchar_t) == 0) {
+                DWORD overwrite = 0;
+                memcpy(&overwrite, body.data(), sizeof(overwrite));
+                auto filename = reinterpret_cast<const wchar_t*>(body.data() + sizeof(DWORD));
+                const auto characters = (body.size() - sizeof(DWORD)) / sizeof(wchar_t);
+                if (filename[characters - 1] || wcsnlen(filename, characters) != characters - 1) break;
+                if (!writer.start(filename, overwrite != 0)) { reply(channel.value, false); return 1; }
+                started = true;
+                path = writer.path();
+                stopTimeout = writer.stopTimeout();
+                DeleteFileW((path + L".failed.txt").c_str());
+                state(path, "RECORDING");
+                if (!reply(channel.value, true, path.c_str(), static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t)))) break;
+            } else if (p.operation == Data && started && p.bytes) {
+                DWORD consumed = 0;
+                bool ok = writer.add(body.data(), p.bytes, &consumed) && consumed == p.bytes;
+                if (!reply(channel.value, ok) || !ok) break;
+            } else if (p.operation == Finish && started && !p.bytes) {
+                acceptedFinish = writer.seal();
+                reply(channel.value, acceptedFinish);
+                break;
+            } else { reply(channel.value, false); break; }
+        }
+        channel.reset();
+        if (!started) return 1;
+        // Disconnect/crash without Finish also seals captured input, but is reported as failed.
+        writer.seal();
+        Watchdog watchdog(path, stopTimeout);
+        state(path, "FINALIZING");
+        bool ok = writer.stop() && acceptedFinish;
+        if (ok) state(path, "COMPLETED"); else failure(path);
+        return ok ? 0 : 1;
+    } catch (...) {
+        if (!path.empty()) failure(path);
+        // Never unwind through a possibly blocked encoder destructor on a fatal Host error.
+        TerminateProcess(GetCurrentProcess(), 1);
+        return 1;
+    }
+}

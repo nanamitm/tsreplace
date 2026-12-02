@@ -1,7 +1,8 @@
 param(
     [ValidateSet('x64', 'x86')][string]$Architecture = 'x64',
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$FFmpegRoot
 )
 $ErrorActionPreference = 'Stop'
 $cmakeCommand = Get-Command cmake -ErrorAction SilentlyContinue
@@ -15,7 +16,9 @@ if ($cmakeCommand) {
 if (!(Test-Path -LiteralPath $cmakePath)) { throw 'Install CMake and Visual Studio C++ build tools.' }
 $platform = if ($Architecture -eq 'x64') { 'x64' } else { 'Win32' }
 $buildPath = Join-Path $PSScriptRoot "build\$Architecture"
-& $cmakePath -S $PSScriptRoot -B $buildPath -A $platform
+$arguments = @('-S', $PSScriptRoot, '-B', $buildPath, '-A', $platform)
+if ($FFmpegRoot) { $arguments += "-DFFMPEG_STATIC_ROOT=$FFmpegRoot" }
+& $cmakePath @arguments
 if ($LASTEXITCODE) { throw 'CMake configure failed.' }
 & $cmakePath --build $buildPath --config $Configuration
 if ($LASTEXITCODE) { throw 'Build failed.' }
@@ -25,3 +28,4 @@ if (!$SkipTests) {
     if ($LASTEXITCODE) { throw 'Tests failed.' }
 }
 Write-Output (Join-Path $buildPath "$Configuration\Write_TSReplac.dll")
+Write-Output (Join-Path $buildPath "$Configuration\TSReplacHost.exe")

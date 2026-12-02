@@ -1,0 +1,176 @@
+"""Real recording tests: self-contained Host, DLL unload, overlapping finalization and failure."""
+import argparse
+import ctypes as C
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from test_internal_encoder_eof import run, video_pts, audio_packets
+
+
+class Api:
+    def __init__(self, path):
+        self.dll = C.WinDLL(str(path))
+        signatures = {
+            "CreateCtrl": [C.POINTER(C.c_uint32)], "DeleteCtrl": [C.c_uint32],
+            "StartSave": [C.c_uint32, C.c_wchar_p, C.c_int, C.c_uint64],
+            "StopSave": [C.c_uint32],
+            "AddTSBuff": [C.c_uint32, C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)],
+            "GetSaveFilePath": [C.c_uint32, C.c_wchar_p, C.POINTER(C.c_uint32)],
+        }
+        for name, args in signatures.items():
+            fn = getattr(self.dll, name)
+            fn.argtypes, fn.restype = args, C.c_int
+            setattr(self, name, fn)
+
+    def create(self):
+        value = C.c_uint32()
+        assert self.CreateCtrl(C.byref(value))
+        return value.value
+
+    def feed(self, control, data):
+        for start in range(0, len(data), 188 * 256):
+            block = data[start:start + 188 * 256]
+            size = C.c_uint32()
+            assert self.AddTSBuff(control, block, len(block), C.byref(size)) and size.value == len(block)
+
+    def saved(self, control):
+        size = C.c_uint32()
+        assert self.GetSaveFilePath(control, None, C.byref(size))
+        path = C.create_unicode_buffer(size.value)
+        assert self.GetSaveFilePath(control, path, C.byref(size))
+        return Path(path.value)
+
+
+def configure(runtime, **values):
+    defaults = dict(HostPath="TSReplacHost.exe", EncoderPath="", EncoderOptions="",
+                    TsreplaceOptions="--service 101", BuiltinBitrateKbps=1000,
+                    BuiltinThreads=2, QueueMiB=64, StopTimeoutSec=30)
+    defaults.update(values)
+    ini = runtime / "Write_TSReplac.ini"
+    ini.write_text("[SET]\n" + "".join(f"{key}={value}\n" for key, value in defaults.items() if value is not None), encoding="utf-16")
+    C.windll.kernel32.WritePrivateProfileStringW(None, None, None, str(ini))
+
+
+def state(path):
+    return Path(str(path) + ".state.txt").read_text().splitlines()[0]
+
+
+def wait(host, path, expected=0):
+    result = subprocess.run([str(host), "--wait", str(path), "--timeout", "40"], timeout=45)
+    assert result.returncode == expected, (path, result.returncode, state(path))
+
+
+def record_child(runtime, source, output):
+    # Process exit immediately after StopSave must not terminate the finishing Host.
+    api = Api(runtime / "Write_TSReplac.dll")
+    control = api.create()
+    assert api.StartSave(control, str(output), 0, 0)
+    api.feed(control, source.read_bytes())
+    tick = time.perf_counter()
+    assert api.StopSave(control)
+    elapsed = time.perf_counter() - tick
+    assert elapsed < 0.5, elapsed
+    assert api.DeleteCtrl(control)
+    import _ctypes
+    _ctypes.FreeLibrary(api.dll._handle)
+    print(f"StopSave + DLL unload: stop_ms={elapsed * 1000:.1f}", flush=True)
+
+
+def validate(ffmpeg, source, output):
+    original, encoded = source.read_bytes(), output.read_bytes()
+    assert video_pts(ffmpeg, source) == video_pts(ffmpeg, output), f"lost video timestamps: {output}"
+    for pid in (0x101, 0x102):
+        assert audio_packets(original, pid) == audio_packets(encoded, pid), f"changed audio {pid:#x}"
+    run([ffmpeg, "-v", "error", "-xerror", "-i", output, "-map", "0:v", "-map", "0:a", "-f", "null", "-"], timeout=30)
+    assert len(encoded) < len(original)
+    print(f"PASS {output.name}: 240 video PTS, byte-exact two audio PIDs, full decode; {len(original)} -> {len(encoded)}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plugin", type=Path, required=True)
+    parser.add_argument("--host", type=Path, required=True)
+    parser.add_argument("--ffmpeg", type=Path, required=True)
+    parser.add_argument("--work-dir", type=Path, default=Path("work/recording-host-test"))
+    args = parser.parse_args()
+    runtime = args.work_dir.resolve() / "空白 日本語"
+    runtime.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(args.plugin, runtime / "Write_TSReplac.dll")
+    shutil.copy2(args.host, runtime / "TSReplacHost.exe")
+    host = runtime / "TSReplacHost.exe"
+    configure(runtime)
+    sources = []
+    for mode in ("progressive", "interlaced"):
+        source = runtime / f"{mode}.ts"
+        command = [args.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i",
+                   "testsrc2=size=720x480:rate=30000/1001", "-f", "lavfi", "-i",
+                   "sine=frequency=440:sample_rate=48000", "-f", "lavfi", "-i",
+                   "sine=frequency=880:sample_rate=48000", "-t", "8", "-map", "0:v",
+                   "-map", "1:a", "-map", "2:a", "-c:v", "mpeg2video", "-b:v", "5M",
+                   "-g", "15", "-c:a", "aac", "-b:a", "128k", "-mpegts_service_id", "101"]
+        if mode == "interlaced": command += ["-flags", "+ildct+ilme", "-top", "1"]
+        run(command + ["-f", "mpegts", source])
+        assert len(video_pts(args.ffmpeg, source)) == 240
+        sources.append(source)
+    api = Api(runtime / "Write_TSReplac.dll")
+    control, second = api.create(), api.create()
+    output, output2 = runtime / "録画.ts", runtime / "次の録画.ts"
+    for path in (output, output2, runtime / "録画-(1).ts"): path.unlink(missing_ok=True)
+    assert api.StartSave(control, str(output), 0, 999999999)
+    assert api.StartSave(second, str(output), 0, 0)
+    duplicate = api.saved(second)
+    assert duplicate != output
+    api.feed(control, sources[0].read_bytes())
+    api.feed(second, sources[1].read_bytes())
+    tick = time.perf_counter()
+    assert api.StopSave(control)
+    stop_ms = (time.perf_counter() - tick) * 1000
+    assert stop_ms < 500, stop_ms
+    # Restart the same control while its previous Host is still finalizing.
+    assert api.StartSave(control, str(output2), 0, 0)
+    api.feed(control, sources[0].read_bytes())
+    assert api.StopSave(control)
+    # DeleteCtrl of an active recording also transfers finishing ownership.
+    assert api.DeleteCtrl(second)
+    assert api.DeleteCtrl(control)
+    for source, path in ((sources[0], output), (sources[1], duplicate), (sources[0], output2)):
+        wait(host, path)
+        validate(args.ffmpeg, source, path)
+    print(f"PASS parallel/restart/DeleteCtrl: first stop_ms={stop_ms:.1f}", flush=True)
+    # A real external encoder with delayed EOF tests asynchronous completion deterministically.
+    replacement = runtime / "replacement.ts"
+    run([args.ffmpeg, "-v", "error", "-y", "-copyts", "-i", sources[0], "-map", "0:v:0", "-an",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-g", "30", "-f", "mpegts", replacement])
+    options = subprocess.list2cmdline([str(Path(__file__).resolve()), "--mock-encoder", str(replacement), "2"])
+    configure(runtime, EncoderPath=sys.executable, EncoderOptions=options)
+    detached = runtime / "detached.ts"
+    detached.unlink(missing_ok=True)
+    run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, sources[0], detached], timeout=20)
+    assert state(detached) == "FINALIZING", state(detached)
+    wait(host, detached)
+    validate(args.ffmpeg, sources[0], detached)
+    print("PASS external encoder: Host survives client process exit and DLL unload", flush=True)
+    # Timeout must fail in the Host without blocking StopSave or leaking its encoder child.
+    options = subprocess.list2cmdline([str(Path(__file__).resolve()), "--mock-encoder", str(replacement), "30"])
+    configure(runtime, EncoderPath=sys.executable, EncoderOptions=options, StopTimeoutSec=1)
+    failed = runtime / "timeout.ts"
+    failed.unlink(missing_ok=True)
+    run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, sources[0], failed], timeout=20)
+    wait(host, failed, 1)
+    assert Path(str(failed) + ".failed.txt").exists()
+    print("PASS hung encoder: Host timeout, failure state and marker", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--mock-encoder":
+        data = Path(sys.argv[2]).read_bytes()
+        sys.stdin.buffer.read()
+        time.sleep(float(sys.argv[3]))
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    elif len(sys.argv) == 5 and sys.argv[1] == "--record-child":
+        record_child(*(Path(value) for value in sys.argv[2:]))
+    else:
+        main()
