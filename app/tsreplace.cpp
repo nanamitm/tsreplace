@@ -2447,6 +2447,19 @@ RGY_ERR TSReplace::restruct() {
                     if (auto flushErr = flushHeldADTSPES(tailTrimPTS() != TIMESTAMP_INVALID_VALUE); flushErr != RGY_ERR_NONE) {
                         return flushErr;
                     }
+                    // An internal encoder consumes exactly this input. At natural
+                    // input EOF there may still be reordered/delayed video packets
+                    // beyond the last source DTS. Drain them before close() drops
+                    // the replacement reader. Explicit cut timelines keep their
+                    // existing output boundaries.
+                    if (m_encoder && !cutMode() && m_vidFirstTimestampOut != TIMESTAMP_INVALID_VALUE) {
+                        for (;;) {
+                            auto [videoErr, packet] = m_videoReplace->getFrontPktAndPop();
+                            if (videoErr == RGY_ERR_MORE_DATA) break;
+                            if (videoErr != RGY_ERR_NONE) return videoErr;
+                            if (auto writeErr = writeReplacedVideo(packet.get()); writeErr != RGY_ERR_NONE) return writeErr;
+                        }
+                    }
                 }
                 return err;
             }

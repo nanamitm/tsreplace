@@ -1,0 +1,36 @@
+name: Write_TSReplac
+
+on:
+  push:
+    paths:
+      - 'Write_TSReplac/**'
+      - '.github/workflows/write_tsreplac.yml'
+  pull_request:
+    paths:
+      - 'Write_TSReplac/**'
+      - '.github/workflows/write_tsreplac.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test plugin ABI and processes
+        shell: pwsh
+        run: ./Write_TSReplac/build.ps1 -Architecture ${{ matrix.architecture }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Write_TSReplac-${{ matrix.architecture }}
+          path: |
+            Write_TSReplac/build/${{ matrix.architecture }}/Release/Write_TSReplac.dll
+            Write_TSReplac/Write_TSReplac.ini.example
+            Write_TSReplac/README.md
+            Write_TSReplac/LICENSE

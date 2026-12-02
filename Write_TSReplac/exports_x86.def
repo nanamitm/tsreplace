@@ -1,0 +1,10 @@
+LIBRARY Write_TSReplac
+EXPORTS
+ GetPlugInName=_GetPlugInName@8 @1
+ Setting=_Setting@4 @2
+ CreateCtrl=_CreateCtrl@4 @3
+ DeleteCtrl=_DeleteCtrl@4 @4
+ StartSave=_StartSave@20 @5
+ StopSave=_StopSave@4 @6
+ GetSaveFilePath=_GetSaveFilePath@12 @7
+ AddTSBuff=_AddTSBuff@16 @8

@@ -1,0 +1,8 @@
+; Copy as Write_TSReplac.ini beside the DLL. Relative paths use the DLL directory.
+[SET]
+TsreplacePath=tsreplace.exe
+TsreplaceOptions=
+EncoderPath=QSVEncC64.exe
+EncoderOptions=-i - --input-format mpegts --tff --vpp-deinterlace normal -c h264 --icq 23 --gop-len 90 --output-format mpegts -o -
+QueueMiB=64
+StopTimeoutSec=60
