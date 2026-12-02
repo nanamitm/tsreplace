@@ -16,3 +16,5 @@
 #define IDC_STATE_FILE 1014
 #define IDC_INI_PATH 1015
 #define IDC_DEFAULTS 1016
+
+#define IDC_THEME 1017

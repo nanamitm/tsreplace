@@ -43,6 +43,9 @@ jobs:
             Write_TSReplac/Write_TSReplac.ini.example
             Write_TSReplac/README.md
             Write_TSReplac/LICENSE
+            Write_TSReplac/third_party/darkmodelib/LICENSE.md
+            Write_TSReplac/third_party/darkmodelib/LICENSE-MIT.md
+            Write_TSReplac/third_party/darkmodelib/docs/LICENSE*.md
             work/Write_TSReplac-sources.zip
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/ffmpeg/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/openh264/copyright

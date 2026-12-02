@@ -81,6 +81,8 @@ void writeSettings(const std::vector<std::pair<const wchar_t*, std::wstring>>& v
 
 SettingsValues SettingsValues::load() {
     SettingsValues v;
+    const auto mode = GetPrivateProfileIntW(L"SET", L"DarkMode", 2, iniPath().c_str());
+    v.darkMode = mode <= 2 ? static_cast<int>(mode) : 2;
     v.host = readSetting(L"HostPath", v.host.c_str());
     v.encoder = readSetting(L"EncoderPath", L"");
     v.builtin = v.encoder.empty();
@@ -95,6 +97,7 @@ SettingsValues SettingsValues::load() {
     return v;
 }
 void SettingsValues::validate() const {
+    if (darkMode < 0 || darkMode > 2) throw InvalidSetting{IDC_THEME, L"表示モードを選択してください。"};
     auto executable = [](const std::wstring& value, int control, const wchar_t* name) {
         if (value.empty() || value.find_first_of(L"\"\r\n") != std::wstring::npos)
             throw InvalidSetting{control, std::wstring(name) + L"のパスを、引用符で囲まずに指定してください。"};
@@ -121,7 +124,7 @@ void SettingsValues::validate() const {
 }
 void SettingsValues::save() const {
     validate();
-    writeSettings({{L"HostPath", host}, {L"EncoderPath", builtin ? L"" : encoder},
+    writeSettings({{L"DarkMode", std::to_wstring(darkMode)}, {L"HostPath", host}, {L"EncoderPath", builtin ? L"" : encoder},
         {L"EncoderOptions", encoderOptions}, {L"TsreplaceOptions", tsOptions},
         {L"BuiltinBitrateKbps", bitrate}, {L"BuiltinGop", gop}, {L"BuiltinThreads", threads},
         {L"QueueMiB", queue}, {L"StopTimeoutSec", timeout}, {L"WriteStateFile", stateFile ? L"1" : L"0"}});

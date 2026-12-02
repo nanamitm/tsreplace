@@ -12,3 +12,5 @@ QueueMiB=64
 StopTimeoutSec=60
 ; Optional state file for --wait. Disabled by default.
 WriteStateFile=0
+; GUI appearance: 0=light, 1=dark, 2=follow Windows (default).
+DarkMode=2

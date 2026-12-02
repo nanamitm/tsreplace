@@ -34,9 +34,14 @@ BuiltinThreads=0
 QueueMiB=64
 StopTimeoutSec=60
 WriteStateFile=0
+DarkMode=2
 ```
 
 `HostPath`と`EncoderPath`の相対パスはINIのあるフォルダーが基準です。パス値自体を引用符で囲まないでください。日本語を含む設定はUTF-16 LE（BOM付き）で保存します。設定ボタンで専用のGUIを開きます。内蔵／外部エンコーダの選択、EXEの参照、各数値・引数・状態ファイル出力を編集できます。「OK」で保存し、「キャンセル」では変更しません。「既定値に戻す」も「OK」を押すまでは保存しません。数値範囲やEXEパスを検証し、既存のコメント・未対応キー・別セクションを保持してUTF-16 LEのINIへ保存します。設定は録画開始時に読み込みます。旧`TsreplacePath`は使用しません。
+
+画面右上の「表示」から「Windowsに合わせる／ライト／ダーク」を選べます。選択すると画面上で即時に切り替わり、「OK」で保存します。`DarkMode`はwwwcと同じ値（0=ライト、1=ダーク、2=Windowsに合わせる）で、既定は2です。Windows設定の変更にも追従し、ハイコントラスト時はシステム配色を優先します。
+
+wwwcと同じ`darkmodelib`をDLLへ静的リンクし、タイトルバー、入力欄、ボタン、チェックボックス、メッセージボックスなどを配色します。テーマの適用は設定画面とその所有ダイアログに限定します。TVTest/EDCB全体の表示モードやWindows設定は変更しません。共通コントロールv6の有効化も設定画面の呼び出し中だけ行います。参照先のシェル部品はWindows側のテーマ設定にも依存します。
 
 `EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、OpenH264でH.264へ圧縮します。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。
 
@@ -118,4 +123,4 @@ python scripts/test_recording_host.py --plugin <Write_TSReplac.dll> --host <TSRe
 
 ## ライセンス
 
-本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clauseです。静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。
+本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clauseです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。

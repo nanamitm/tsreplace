@@ -48,6 +48,8 @@ def main():
         archive.writestr("REBUILD.txt", f"""Corresponding sources for Write_TSReplac with static FFmpeg/OpenH264.
 The application/plugin sources are under tsreplace/. See Write_TSReplac/README.md.
 The plugin source code is MIT; FFmpeg is LGPL-2.1-or-later; OpenH264 is BSD-2-Clause.
+Vendored darkmodelib is MPL-2.0 with MIT portions; its source, local changes and
+license notices are under tsreplace/Write_TSReplac/third_party/darkmodelib/.
 FFmpeg was built without GPL/nonfree/x264. Source license texts are included.
 The ffmpeg/ tree, when supplied, already contains the vcpkg source patches.
 An OpenH264 tar.gz, when supplied, is the original v2.6.0 source; its meson patch is

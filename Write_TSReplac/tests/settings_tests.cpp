@@ -28,7 +28,7 @@ int wmain() {
         { std::ofstream file(directory / L"TSReplacHost.exe"); file << "test"; }
         { std::ofstream file(directory / L"外部 encoder.exe"); file << "test"; }
         auto values = SettingsValues::load();
-        check(values.builtin && !values.stateFile && values.bitrate == L"4000", "missing INI defaults");
+        check(values.builtin && !values.stateFile && values.bitrate == L"4000" && values.darkMode == 2, "missing INI defaults");
         check(!fs::exists(iniPath()), "opening settings must not create the INI");
         values.save();
         auto saved = bytes(iniPath());
@@ -39,6 +39,7 @@ int wmain() {
         // Preserve user comments, keys and sections while migrating a UTF-8 INI to UTF-16.
         { std::ofstream file(iniPath(), std::ios::binary | std::ios::trunc); file << "; 設定メモ\r\n[SET]\r\nUnknownKey=keep\r\n[OTHER]\r\n日本語=保持\r\n"; }
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, iniPath().c_str());
+        values.darkMode = 1;
         values.builtin = false;
         values.encoder = L"外部 encoder.exe";
         values.encoderOptions = L"-i - -o -";
@@ -51,7 +52,7 @@ int wmain() {
         values.tsOptions = L"--service 101";
         values.save();
         auto roundTrip = SettingsValues::load();
-        check(!roundTrip.builtin && roundTrip.encoder == values.encoder && roundTrip.stateFile, "external encoder and Unicode path round trip");
+        check(!roundTrip.builtin && roundTrip.encoder == values.encoder && roundTrip.stateFile && roundTrip.darkMode == 1, "external encoder and Unicode path round trip");
         check(roundTrip.bitrate == L"1200" && roundTrip.gop == L"90" && roundTrip.threads == L"2" && roundTrip.queue == L"128" && roundTrip.timeout == L"90", "all numeric settings round trip");
         check(readSetting(L"UnknownKey", L"") == L"keep", "unknown SET key preserved");
         wchar_t extra[80]{};
@@ -65,7 +66,7 @@ int wmain() {
 
         // Failed saves leave the entire original INI intact.
         auto original = bytes(iniPath());
-        auto bad = values;
+        auto bad = values; bad.darkMode = 3; invalid([&] { bad.save(); }, IDC_THEME);
         bad = values; bad.queue = L"0";
         invalid([&] { bad.save(); }, IDC_QUEUE);
         check(bytes(iniPath()) == original, "invalid save must not change INI");
@@ -89,6 +90,12 @@ int wmain() {
         }
         for (const auto& entry : fs::directory_iterator(directory))
             check(entry.path().filename().native().find(L".tmp.") == std::wstring::npos, "temporary file cleaned up");
+        for (int mode : {0, 2, 1}) {
+            values.darkMode = mode; values.save();
+            check(SettingsValues::load().darkMode == mode, "theme mode round trip");
+        }
+        WritePrivateProfileStringW(L"SET", L"DarkMode", L"999", iniPath().c_str());
+        check(SettingsValues::load().darkMode == 2, "unknown theme mode falls back to Windows");
         values.builtin = true; values.stateFile = false; values.save();
         Config internal;
         check(internal.useBuiltin && !internal.writeStateFile && internal.builtin.bitrateKbps == 1200, "switch back to built-in");

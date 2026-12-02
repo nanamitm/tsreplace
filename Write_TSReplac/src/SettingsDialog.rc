@@ -2,6 +2,7 @@
 #include <windows.h>
 #include "SettingsResource.h"
 
+200 RT_MANIFEST "SettingsDialog.manifest"
 
 IDD_SETTINGS DIALOGEX 0, 0, 476, 366
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
@@ -9,6 +10,8 @@ CAPTION "Write_TSReplac の設定"
 FONT 9, "Yu Gothic UI", 400, 0, 128
 BEGIN
     LTEXT "録画設定の変更は、次回の録画から反映されます。", -1, 12, 9, 310, 12
+    LTEXT "表示(&M):", -1, 330, 9, 40, 12
+    COMBOBOX IDC_THEME, 373, 6, 91, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     GROUPBOX "エンコーダ", -1, 12, 26, 452, 151
     AUTORADIOBUTTON "内蔵エンコーダ（FFmpeg / OpenH264）", IDC_BUILTIN, 20, 40, 233, 14, WS_GROUP | WS_TABSTOP
     AUTORADIOBUTTON "外部エンコーダ", IDC_EXTERNAL, 264, 40, 178, 14, WS_TABSTOP

@@ -35,8 +35,23 @@ foreach(_library avformat avfilter avcodec swscale avutil openh264)
     list(APPEND _ffmpeg_libraries "${FFMPEG_${_library}_LIBRARY}")
   endif()
 endforeach()
-add_library(Write_TSReplac SHARED src/plugin.cpp src/SettingsDialog.cpp src/SettingsStore.cpp src/SettingsDialog.rc)
+add_library(Write_TSReplac SHARED src/plugin.cpp src/SettingsDialog.cpp src/SettingsStore.cpp src/SettingsTheme.cpp src/SettingsDialog.rc)
 target_link_libraries(Write_TSReplac PRIVATE shell32 user32 comdlg32)
+
+# Same Win32 dark mode library used by WWWC, with window-only plugin isolation.
+set(_dark "${CMAKE_CURRENT_SOURCE_DIR}/third_party/darkmodelib")
+set(_dark_sources Darkmodelib DmlibColor DmlibDpi DmlibHook DmlibIni DmlibPaintHelper
+  DmlibSubclass DmlibSubclassControl DmlibSubclassWindow DmlibWinApi)
+list(TRANSFORM _dark_sources PREPEND "${_dark}/src/")
+list(TRANSFORM _dark_sources APPEND ".cpp")
+add_library(settings_darkmode STATIC ${_dark_sources})
+set_target_properties(settings_darkmode PROPERTIES CXX_STANDARD 20)
+target_include_directories(settings_darkmode PUBLIC "${_dark}/include" PRIVATE "${_dark}/src")
+target_compile_definitions(settings_darkmode PRIVATE _WINDOWS STRICT_TYPED_ITEMIDS VC_EXTRALEAN SUPPORT_UTF8
+  _DARKMODELIB_NO_INI_CONFIG _DARKMODELIB_CUSTOM_MEM=0x002 _DARKMODELIB_WINDOW_ONLY _DARKMODELIB_USE_SCROLLBAR_FIX=0)
+target_compile_options(settings_darkmode PRIVATE /Zc:__cplusplus)
+target_link_libraries(settings_darkmode PUBLIC comctl32 uxtheme dwmapi gdi32 advapi32 shlwapi)
+target_link_libraries(Write_TSReplac PRIVATE settings_darkmode)
 
 # Build the same processing core used by the standalone CLI, without its entry point.
 set(_app "${CMAKE_CURRENT_SOURCE_DIR}/../app")
@@ -71,6 +86,10 @@ target_link_libraries(TSReplacHost PRIVATE shell32 ${_ffmpeg_libraries}
   dxva2 d3d11 d3d12 dxgi vfw32 shlwapi psapi)
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(settings_theme_tests tests/settings_theme_tests.cpp src/SettingsTheme.cpp src/SettingsDialog.rc)
+  target_include_directories(settings_theme_tests PRIVATE src)
+  target_link_libraries(settings_theme_tests PRIVATE settings_darkmode user32)
+  add_test(NAME settings_theme COMMAND settings_theme_tests)
   add_executable(settings_tests tests/settings_tests.cpp src/SettingsStore.cpp)
   target_include_directories(settings_tests PRIVATE src)
   target_link_libraries(settings_tests PRIVATE shell32)

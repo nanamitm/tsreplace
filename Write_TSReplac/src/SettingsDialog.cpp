@@ -1,5 +1,6 @@
 #include "SettingsDialog.h"
 #include "SettingsStore.h"
+#include "SettingsTheme.h"
 #include <commdlg.h>
 #include <system_error>
 
@@ -26,7 +27,14 @@ void modeChanged(HWND dialog) {
     for (int id : {IDC_BITRATE, IDC_GOP, IDC_THREADS}) EnableWindow(GetDlgItem(dialog, id), builtin);
     for (int id : {IDC_ENCODER_PATH, IDC_ENCODER_BROWSE, IDC_ENCODER_OPTIONS}) EnableWindow(GetDlgItem(dialog, id), !builtin);
 }
+SettingsTheme* theme(HWND dialog) { return reinterpret_cast<SettingsTheme*>(GetWindowLongPtrW(dialog, DWLP_USER)); }
+int selectedTheme(HWND dialog) {
+    const auto selection = SendDlgItemMessageW(dialog, IDC_THEME, CB_GETCURSEL, 0, 0);
+    return selection == 1 ? 0 : selection == 2 ? 1 : 2;
+}
 void fill(HWND dialog, const SettingsValues& values) {
+    SendDlgItemMessageW(dialog, IDC_THEME, CB_SETCURSEL, values.darkMode == 0 ? 1 : values.darkMode == 1 ? 2 : 0, 0);
+    if (theme(dialog)) theme(dialog)->setMode(values.darkMode);
     CheckRadioButton(dialog, IDC_BUILTIN, IDC_EXTERNAL, values.builtin ? IDC_BUILTIN : IDC_EXTERNAL);
     for (const auto& entry : std::vector<std::pair<int, std::wstring>>{
         {IDC_HOST_PATH, values.host}, {IDC_ENCODER_PATH, values.encoder}, {IDC_ENCODER_OPTIONS, values.encoderOptions},
@@ -38,6 +46,7 @@ void fill(HWND dialog, const SettingsValues& values) {
 }
 SettingsValues collect(HWND dialog) {
     SettingsValues values;
+    values.darkMode = selectedTheme(dialog);
     values.builtin = IsDlgButtonChecked(dialog, IDC_BUILTIN) == BST_CHECKED;
     values.stateFile = IsDlgButtonChecked(dialog, IDC_STATE_FILE) == BST_CHECKED;
     values.host = trim(text(dialog, IDC_HOST_PATH));
@@ -82,6 +91,10 @@ INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
     try {
         switch (message) {
         case WM_INITDIALOG:
+            SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+            theme(dialog)->attach(dialog);
+            for (const auto* name : {L"Windowsに合わせる", L"ライト", L"ダーク"})
+                SendDlgItemMessageW(dialog, IDC_THEME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             for (int id : {IDC_HOST_PATH, IDC_ENCODER_PATH, IDC_ENCODER_OPTIONS, IDC_TS_OPTIONS})
                 SendDlgItemMessageW(dialog, id, EM_SETLIMITTEXT, 32766, 0);
             for (int id : {IDC_BITRATE, IDC_GOP, IDC_THREADS, IDC_QUEUE, IDC_TIMEOUT})
@@ -89,11 +102,17 @@ INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
             SetDlgItemTextW(dialog, IDC_INI_PATH, (L"設定ファイル: " + iniPath().native()).c_str());
             fill(dialog, SettingsValues::load());
             return TRUE;
+        case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED:
+            if (theme(dialog)) theme(dialog)->refresh();
+            return FALSE;
         case WM_CLOSE:
             EndDialog(dialog, IDCANCEL);
             return TRUE;
         case WM_COMMAND:
             switch (LOWORD(wParam)) {
+            case IDC_THEME:
+                if (HIWORD(wParam) == CBN_SELCHANGE && theme(dialog)) theme(dialog)->setMode(selectedTheme(dialog));
+                return TRUE;
             case IDC_BUILTIN: case IDC_EXTERNAL:
                 modeChanged(dialog);
                 return TRUE;
@@ -129,7 +148,12 @@ INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
 }
 }
 void showSettingsDialog(HWND parent) {
-    if (DialogBoxParamW(moduleHandle, MAKEINTRESOURCEW(IDD_SETTINGS), parent, procedure, 0) == -1)
+    SettingsTheme appearance(moduleHandle);
+    if (!appearance.available()) {
+        MessageBoxW(parent, L"設定画面は既に開かれています。", L"Write_TSReplac", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (DialogBoxParamW(moduleHandle, MAKEINTRESOURCEW(IDD_SETTINGS), parent, procedure, reinterpret_cast<LPARAM>(&appearance)) == -1)
         MessageBoxW(parent, L"設定画面を作成できませんでした。", L"Write_TSReplac", MB_OK | MB_ICONERROR);
 }
 }
