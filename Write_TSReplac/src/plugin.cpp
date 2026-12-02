@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "HostProtocol.h"
+#include "SettingsDialog.h"
 namespace tsr {
 class Writer {
 public:
@@ -133,16 +134,8 @@ BOOL WINAPI GetPlugInName(wchar_t* name, DWORD* length) noexcept {
     try { return copyString(L"tsreplace 映像圧縮TS出力 PlugIn", name, length); } catch (...) { return FALSE; }
 }
 void WINAPI Setting(HWND parent) noexcept {
-    try {
-        auto path = iniPath();
-        if (!fs::exists(path)) {
-            // Profile APIs recognize UTF-16LE. Preserve non-ASCII executable paths.
-            Handle ini(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-            std::wstring text = L"\xFEFF[SET]\r\nHostPath=TSReplacHost.exe\r\nTsreplaceOptions=\r\nEncoderPath=\r\nEncoderOptions=\r\nBuiltinBitrateKbps=4000\r\nBuiltinGop=60\r\nBuiltinThreads=0\r\nQueueMiB=64\r\nStopTimeoutSec=60\r\nWriteStateFile=0\r\n";
-            if (ini) writeAll(ini.value, reinterpret_cast<const BYTE*>(text.data()), text.size() * sizeof(wchar_t));
-        }
-        ShellExecuteW(parent, L"open", L"notepad.exe", quote(path).c_str(), nullptr, SW_SHOWNORMAL);
-    } catch (...) {}
+    try { showSettingsDialog(parent); }
+    catch (...) { MessageBoxW(parent, L"設定画面を開けませんでした。", L"Write_TSReplac", MB_OK | MB_ICONERROR); }
 }
 BOOL WINAPI CreateCtrl(DWORD* id) noexcept {
     if (!id) return FALSE;
