@@ -5,11 +5,15 @@ on:
     paths:
       - 'Write_TSReplac/**'
       - 'app/**'
+      - 'build-cli.ps1'
+      - 'scripts/test_static_cli.py'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
     paths:
       - 'Write_TSReplac/**'
       - 'app/**'
+      - 'build-cli.ps1'
+      - 'scripts/test_static_cli.py'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
 
@@ -31,6 +35,9 @@ jobs:
       - name: Build and test plugin ABI and processes
         shell: pwsh
         run: ./Write_TSReplac/build.ps1 -Architecture ${{ matrix.architecture }}
+      - name: Test standalone CLI without FFmpeg DLLs
+        shell: pwsh
+        run: python scripts/test_static_cli.py --tsreplace Write_TSReplac/build/${{ matrix.architecture }}/Release/tsreplace.exe --work-dir work/static-cli-smoke
       - name: Package corresponding sources
         shell: pwsh
         run: python Write_TSReplac/package_sources.py --vcpkg-root $env:VCPKG_INSTALLATION_ROOT --output work/Write_TSReplac-sources.zip
@@ -40,6 +47,7 @@ jobs:
           path: |
             Write_TSReplac/build/${{ matrix.architecture }}/Release/Write_TSReplac.dll
             Write_TSReplac/build/${{ matrix.architecture }}/Release/TSReplacHost.exe
+            Write_TSReplac/build/${{ matrix.architecture }}/Release/tsreplace.exe
             Write_TSReplac/Write_TSReplac.ini.example
             Write_TSReplac/README.md
             Write_TSReplac/LICENSE

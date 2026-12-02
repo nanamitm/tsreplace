@@ -63,6 +63,7 @@ Rebuild the static dependencies using these overlays, for example:
 vcpkg install ffmpeg[core,avcodec,avformat,avfilter,swscale,openh264]:x64-windows-static --overlay-ports=<this directory>/vcpkg-overlays --x-install-root=<tsreplace checkout>/work/vcpkg-installed
 Then run from tsreplace/:
   ./Write_TSReplac/build.ps1 -Architecture x64
+To rebuild only the standalone static CLI: ./build-cli.ps1 -Architecture x64
 An alternative FFmpeg installation can be supplied using -FFmpegRoot.
 Full plugin source is supplied so you can modify FFmpeg and rebuild/relink TSReplacHost.exe.
 The Host statically links both the tsreplace core and FFmpeg; no tsreplace.exe or FFmpeg DLLs are required.

@@ -69,7 +69,13 @@
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
-  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Label="UserMacros">
+    <VcpkgEnabled>false</VcpkgEnabled>
+    <FFmpegTriplet Condition="'$(Platform)'=='x64'">x64-windows-static</FFmpegTriplet>
+    <FFmpegTriplet Condition="'$(Platform)'=='Win32'">x86-windows-static</FFmpegTriplet>
+    <FFmpegStaticRoot Condition="'$(FFmpegStaticRoot)'==''">$(MSBuildThisFileDirectory)..\work\vcpkg-installed\$(FFmpegTriplet)</FFmpegStaticRoot>
+    <FFmpegStaticSubdir Condition="'$(Configuration)'=='Debug'">debug\</FFmpegStaticSubdir>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <OutDir>$(SolutionDir)_build\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(OutDir)obj\$(ProjectName)\</IntDir>
@@ -89,26 +95,19 @@
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;WIN32;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>TSREPLACE_STATIC_FFMPEG;_CRT_SECURE_NO_WARNINGS;WIN32;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>..\ffmpeg_lgpl\include</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(FFmpegStaticRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>..\ffmpeg_lgpl\lib\$(Platform)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
-    <PostBuildEvent>
-      <Command>copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avcodec-*.dll"  "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avfilter-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avformat-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avutil-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\swresample-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avdevice-*.dll" "$(OutDir)" &gt; NUL</Command>
-    </PostBuildEvent>
     <Manifest>
       <AdditionalManifestFiles>tsreplace.manifest</AdditionalManifestFiles>
     </Manifest>
@@ -130,12 +129,12 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <WarningLevel>Level3</WarningLevel>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;WIN32;NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>TSREPLACE_STATIC_FFMPEG;_CRT_SECURE_NO_WARNINGS;WIN32;NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>..\ffmpeg_lgpl\include</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(FFmpegStaticRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <Optimization>Full</Optimization>
       <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -149,16 +148,9 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>..\ffmpeg_lgpl\lib\$(Platform)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
-    <PostBuildEvent>
-      <Command>copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avcodec-*.dll"  "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avfilter-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avformat-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avutil-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\swresample-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avdevice-*.dll" "$(OutDir)" &gt; NUL</Command>
-    </PostBuildEvent>
     <Manifest>
       <AdditionalManifestFiles>tsreplace.manifest</AdditionalManifestFiles>
     </Manifest>
@@ -178,26 +170,19 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>TSREPLACE_STATIC_FFMPEG;_CRT_SECURE_NO_WARNINGS;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>..\ffmpeg_lgpl\include</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(FFmpegStaticRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>..\ffmpeg_lgpl\lib\$(Platform)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
-    <PostBuildEvent>
-      <Command>copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avcodec-*.dll"  "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avfilter-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avformat-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avutil-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\swresample-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avdevice-*.dll" "$(OutDir)" &gt; NUL</Command>
-    </PostBuildEvent>
     <Manifest>
       <AdditionalManifestFiles>tsreplace.manifest</AdditionalManifestFiles>
     </Manifest>
@@ -219,12 +204,12 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <WarningLevel>Level3</WarningLevel>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>TSREPLACE_STATIC_FFMPEG;_CRT_SECURE_NO_WARNINGS;NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <LanguageStandard>stdcpp17</LanguageStandard>
-      <AdditionalIncludeDirectories>..\ffmpeg_lgpl\include</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(FFmpegStaticRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <Optimization>Full</Optimization>
       <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -239,16 +224,9 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>..\ffmpeg_lgpl\lib\$(Platform)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
-    <PostBuildEvent>
-      <Command>copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avcodec-*.dll"  "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avfilter-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avformat-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avutil-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\swresample-*.dll" "$(OutDir)" &gt; NUL
-copy /y "$(SolutionDir)ffmpeg_lgpl\lib\$(PlatformName)\avdevice-*.dll" "$(OutDir)" &gt; NUL</Command>
-    </PostBuildEvent>
     <Manifest>
       <AdditionalManifestFiles>tsreplace.manifest</AdditionalManifestFiles>
     </Manifest>
@@ -344,6 +322,7 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
     <ClInclude Include="rgy_util.h" />
     <ClInclude Include="rgy_version.h" />
     <ClInclude Include="tsreplace.h" />
+    <ClInclude Include="tsreplace_cli.h" />
     <ClInclude Include="rgy_ts_preroll.h" />
     <ClInclude Include="tsreplace_version.h" />
   </ItemGroup>
@@ -355,6 +334,9 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|x64'">/c 65001 %(AdditionalOptions)</AdditionalOptions>
     </ResourceCompile>
   </ItemGroup>
+  <Target Name="CheckStaticFFmpeg" BeforeTargets="ClCompile">
+    <Error Condition="!Exists('$(FFmpegStaticRoot)\include\libavcodec\avcodec.h') Or !Exists('$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib\avcodec.lib')" Text="Static FFmpeg is missing. Run Write_TSReplac\prepare-ffmpeg.ps1 or set /p:FFmpegStaticRoot=..." />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

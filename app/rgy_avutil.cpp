@@ -798,7 +798,9 @@ tstring getAVVersions() {
 #if ENABLE_LIBAVDEVICE
     mes += std::string("avdevice   version: ") + ver2str(avdevice_version()) + "\n";
 #endif
+#if !defined(TSREPLACE_STATIC_FFMPEG)
     mes += std::string("swresample version: ") + ver2str(swresample_version()) + "\n";
+#endif // Static TS replacement does not use audio resampling.
     return char_to_tstring(mes);
 }
 

@@ -38,6 +38,7 @@
 #include "rgy_bitstream.h"
 #include "rgy_filesystem.h"
 #include "tsreplace.h"
+#include "tsreplace_cli.h"
 #include "rgy_ts_preroll.h"
 
 static const TCHAR *serviceNum[] = {_T(""), _T("1st"), _T("2nd"), _T("3rd"), _T("4th"), _T("5th"), _T("6th"), _T("7th"), _T("8th"), _T("9th")};
@@ -3122,8 +3123,7 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     return 1;
 }
 
-#ifndef TSREPLACE_LIBRARY
-int _tmain(const int argc, const TCHAR **argv) {
+int runTSReplaceCLI(const int argc, const TCHAR **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
 #endif //#if defined(_WIN32) || defined(_WIN64)
@@ -3268,4 +3268,8 @@ int _tmain(const int argc, const TCHAR **argv) {
     return (err == RGY_ERR_MORE_DATA || err == RGY_ERR_NONE) ? 0 : 1;
 }
 
+#ifndef TSREPLACE_LIBRARY
+int _tmain(const int argc, const TCHAR **argv) {
+    return runTSReplaceCLI(argc, argv);
+}
 #endif // TSREPLACE_LIBRARY

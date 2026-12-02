@@ -59,7 +59,9 @@ extern "C" {
 #if __has_include(<libavcodec/bsf.h>)
 #include <libavcodec/bsf.h>
 #endif
+#if !defined(TSREPLACE_STATIC_FFMPEG)
 #include <libswresample/swresample.h>
+#endif
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
@@ -70,7 +72,9 @@ extern "C" {
 #pragma comment (lib, "avcodec.lib")
 #pragma comment (lib, "avformat.lib")
 #pragma comment (lib, "avutil.lib")
+#if !defined(TSREPLACE_STATIC_FFMPEG)
 #pragma comment (lib, "swresample.lib")
+#endif
 #pragma comment (lib, "avfilter.lib")
 #if ENABLE_LIBAVDEVICE
 #pragma comment (lib, "avdevice.lib")

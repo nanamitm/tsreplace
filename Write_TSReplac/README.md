@@ -14,7 +14,7 @@ DLLはエンコード処理を持ちません。録画ごとに起動するHost�
 
 元TSと内蔵エンコーダ入力には、それぞれ上限付きキューを設けています。映像差し替え用TSはHost内の名前付きパイプでtsreplaceコアへ渡します。外部エンコーダ経路ではコアが外部プロセスを管理します。両経路ともDLLからは同じ開始・データ転送・入力終了のIPCを使用します。
 
-コアは既存CLIと共通のソースを`tsreplace_core`静的ライブラリとしてビルドします。CLIのエントリーポイントは除外し、入出力ストリームを明示的に渡すため、Host全体の標準入出力を差し替えません。単体CLIのビルド方法は従来どおりです。
+コアは既存CLIと共通のソースを`tsreplace_core`静的ライブラリとしてビルドします。CLIのエントリーポイントは除外し、入出力ストリームを明示的に渡すため、Host全体の標準入出力を差し替えません。単体CLIも同じ静的FFmpegを使用します。`build-cli.ps1`、従来のVisual Studioソリューション、プラグインのCMakeビルドから`tsreplace.exe`を生成できます。
 
 ## 導入と設定
 
@@ -109,7 +109,7 @@ Windows、Visual Studio C++、CMake、Windows SDKが必要です。
 
 `-Architecture x86`も用意しています。静的ライブラリは`work/vcpkg-installed/<architecture>-windows-static`です。別の場所は`-FFmpegRoot`で指定できます。FFmpegの`core,avcodec,avformat,avfilter,swscale,openh264`を使用し、GPL/nonfree/x264は有効にしません。
 
-出力は`Write_TSReplac/build/<architecture>/Release/`のDLLとHost.exeです。CMakeはバージョンヘッダーのフォールバックも生成するため、上流の事前ビルドスクリプトは不要です。
+出力は`Write_TSReplac/build/<architecture>/Release/`のDLL、Host.exe、単体CLIのtsreplace.exeです。CMakeはバージョンヘッダーのフォールバックも生成するため、上流の事前ビルドスクリプトは不要です。
 
 CTestは実際のDLL/Hostを使い、ABI、並列コントロール、ファイル名重複、日本語パス、停止後の再開始、DeleteCtrl、DLL解放、非同期失敗、設定エラー、状態ファイルの既定無効・明示無効・明示有効、無効時の待機拒否を確認します。
 

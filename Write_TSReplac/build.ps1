@@ -2,6 +2,7 @@ param(
     [ValidateSet('x64', 'x86')][string]$Architecture = 'x64',
     [ValidateSet('Release', 'Debug')][string]$Configuration = 'Release',
     [switch]$SkipTests,
+    [switch]$CLIOnly,
     [string]$FFmpegRoot
 )
 $ErrorActionPreference = 'Stop'
@@ -20,12 +21,19 @@ $arguments = @('-S', $PSScriptRoot, '-B', $buildPath, '-A', $platform)
 if ($FFmpegRoot) { $arguments += "-DFFMPEG_STATIC_ROOT=$FFmpegRoot" }
 & $cmakePath @arguments
 if ($LASTEXITCODE) { throw 'CMake configure failed.' }
-& $cmakePath --build $buildPath --config $Configuration
+$buildArguments = @('--build', $buildPath, '--config', $Configuration)
+if ($CLIOnly) { $buildArguments += @('--target', 'tsreplace') }
+& $cmakePath @buildArguments
 if ($LASTEXITCODE) { throw 'Build failed.' }
 if (!$SkipTests) {
     $ctestPath = Join-Path (Split-Path $cmakePath) 'ctest.exe'
-    & $ctestPath --test-dir $buildPath -C $Configuration --output-on-failure
+    $testArguments = @('--test-dir', $buildPath, '-C', $Configuration, '--output-on-failure')
+    if ($CLIOnly) { $testArguments += @('-R', '^cli_static_') }
+    & $ctestPath @testArguments
     if ($LASTEXITCODE) { throw 'Tests failed.' }
 }
-Write-Output (Join-Path $buildPath "$Configuration\Write_TSReplac.dll")
-Write-Output (Join-Path $buildPath "$Configuration\TSReplacHost.exe")
+if (!$CLIOnly) {
+    Write-Output (Join-Path $buildPath "$Configuration\Write_TSReplac.dll")
+    Write-Output (Join-Path $buildPath "$Configuration\TSReplacHost.exe")
+}
+Write-Output (Join-Path $buildPath "$Configuration\tsreplace.exe")
