@@ -197,6 +197,9 @@ protected:
 };
 
 struct TSRReplaceParams {
+    // Optional streams; ownership transfers to TSReplace::init, including on failure.
+    FILE* inputStream = nullptr;
+    FILE* outputStream = nullptr;
     tstring input;
     tstring replacefile;
     tstring replacefileformat;
@@ -206,6 +209,7 @@ struct TSRReplaceParams {
     TSRReplaceStartPoint startpoint;
     int64_t replaceDelay;
     bool endAtReplaceEOF;
+    bool drainReplaceEOF;
     int eofCutDelayMs;
     tstring encoderPath;
     std::vector<tstring> encoderArgs;
@@ -390,6 +394,7 @@ protected:
 
     // 置換映像EOF終了関連
     bool    m_endAtReplaceEOF;       // --end-at-replace-eof が有効か
+    bool    m_drainReplaceEOF;       // --drain-replace: live replacement shares the input duration
     int     m_eofCutDelayMs;         // EOF からの余裕時間(ms)
     int64_t m_endTimestampOut;       // 出力終了点 (90kHz単位)
     int64_t m_lastReplaceVidPTSOut;  // 最後に出力した置換映像のPTS

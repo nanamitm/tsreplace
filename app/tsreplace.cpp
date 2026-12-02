@@ -177,6 +177,7 @@ TSRReplaceParams::TSRReplaceParams() :
     startpoint(TSRReplaceStartPoint::KeyframPts),
     replaceDelay(0),
     endAtReplaceEOF(false),
+    drainReplaceEOF(false),
     eofCutDelayMs(100),
     addAud(true),
     addHeaders(true),
@@ -1053,6 +1054,7 @@ TSReplace::TSReplace() :
     m_replaceFirstPTS(TIMESTAMP_INVALID_VALUE),
     m_startTimestampSrc(TIMESTAMP_INVALID_VALUE),
     m_endAtReplaceEOF(false),
+    m_drainReplaceEOF(false),
     m_eofCutDelayMs(100),
     m_endTimestampOut(TIMESTAMP_INVALID_VALUE),
     m_lastReplaceVidPTSOut(TIMESTAMP_INVALID_VALUE) {
@@ -1149,6 +1151,8 @@ RGY_ERR TSReplace::close() {
 }
 
 RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prms) {
+    m_fpTSIn.reset(prms.inputStream);
+    m_fpTSOut.reset(prms.outputStream);
     m_log = log;
     m_fileTS = prms.input;
     m_fileOut = prms.output;
@@ -1201,6 +1205,7 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
 
     // 置換映像EOF終了関連
     m_endAtReplaceEOF    = prms.endAtReplaceEOF;
+    m_drainReplaceEOF    = prms.drainReplaceEOF;
     m_eofCutDelayMs      = prms.eofCutDelayMs;
     m_endTimestampOut      = TIMESTAMP_INVALID_VALUE;
     m_lastReplaceVidPTSOut = TIMESTAMP_INVALID_VALUE;
@@ -1238,7 +1243,9 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     AddMessage(RGY_LOG_INFO, _T("Copy File Timestamp: %s.\n"), m_copyFileTs ? _T("on") : _T("off"));
     AddMessage(RGY_LOG_INFO, _T("Preroll: %d ms.\n"), m_startupPrerollMs);
 
-    if (_tcscmp(m_fileTS.c_str(), _T("-")) != 0) {
+    if (prms.inputStream) {
+        m_fileTSBufSize = 64 * 1024;
+    } else if (_tcscmp(m_fileTS.c_str(), _T("-")) != 0) {
         AddMessage(RGY_LOG_DEBUG, _T("Open input file \"%s\".\n"), m_fileTS.c_str());
         FILE *fptmp = nullptr;
         if (_tfopen_s(&fptmp, m_fileTS.c_str(), _T("rb")) == 0 && fptmp != nullptr) {
@@ -1259,7 +1266,9 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
 #endif //#if defined(_WIN32) || defined(_WIN64)
     }
 
-    if (_tcscmp(m_fileOut.c_str(), _T("-")) != 0) {
+    if (prms.outputStream) {
+        m_outputIsPipe = true;
+    } else if (_tcscmp(m_fileOut.c_str(), _T("-")) != 0) {
         AddMessage(RGY_LOG_DEBUG, _T("Open output file \"%s\".\n"), m_fileOut.c_str());
         FILE *fptmp = nullptr;
         if (_tfopen_s(&fptmp, m_fileOut.c_str(), _T("wb")) == 0 && fptmp != nullptr) {
@@ -2452,7 +2461,7 @@ RGY_ERR TSReplace::restruct() {
                     // beyond the last source DTS. Drain them before close() drops
                     // the replacement reader. Explicit cut timelines keep their
                     // existing output boundaries.
-                    if (m_encoder && !cutMode() && m_vidFirstTimestampOut != TIMESTAMP_INVALID_VALUE) {
+                    if ((m_encoder || m_drainReplaceEOF) && !cutMode() && m_vidFirstTimestampOut != TIMESTAMP_INVALID_VALUE) {
                         for (;;) {
                             auto [videoErr, packet] = m_videoReplace->getFrontPktAndPop();
                             if (videoErr == RGY_ERR_MORE_DATA) break;
@@ -2821,6 +2830,7 @@ static void show_help() {
         _T("   --(no-)remove-typed          remove type-d packets\n")
         _T("\n")
         _T("   --replace-format <string>    set replace file format\n")
+        _T("   --drain-replace              drain live replacement video at input EOF\n")
         _T("\n")
         _T("   --log <filename>             set log file\n")
         _T("   --log-level <string>         set log level\n")
@@ -2952,6 +2962,10 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     if (IS_OPTION("replace-format")) {
         i++;
         prm.replacefileformat = strInput[i];
+        return 0;
+    }
+    if (IS_OPTION("drain-replace")) {
+        prm.drainReplaceEOF = true;
         return 0;
     }
     if (IS_OPTION("cut-list")) {
@@ -3108,6 +3122,7 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     return 1;
 }
 
+#ifndef TSREPLACE_LIBRARY
 int _tmain(const int argc, const TCHAR **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
@@ -3252,3 +3267,5 @@ int _tmain(const int argc, const TCHAR **argv) {
     }
     return (err == RGY_ERR_MORE_DATA || err == RGY_ERR_NONE) ? 0 : 1;
 }
+
+#endif // TSREPLACE_LIBRARY
