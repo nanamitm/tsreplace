@@ -84,6 +84,20 @@ void writeSettings(const std::vector<std::pair<const wchar_t*, std::wstring>>& v
 }
 }
 
+// The check box replaces --(no-)remove-typed: take them out of the options so that both cannot disagree.
+static void takeDataBroadcastOptions(std::wstring& options, bool& dataBroadcast) {
+    for (size_t begin = 0; (begin = options.find_first_not_of(L" \t", begin)) != std::wstring::npos;) {
+        size_t end = begin;
+        for (bool quoted = false; end < options.size() && (quoted || (options[end] != L' ' && options[end] != L'\t')); ++end)
+            if (options[end] == L'"') quoted = !quoted;
+        const auto option = options.substr(begin, end - begin);
+        if (option != L"--remove-typed" && option != L"--no-remove-typed") { begin = end; continue; }
+        dataBroadcast = option == L"--no-remove-typed";
+        const auto next = options.find_first_not_of(L" \t", end);
+        options.erase(begin, next == std::wstring::npos ? next : next - begin);
+        if (next == std::wstring::npos) options.erase(options.find_last_not_of(L" \t") + 1);
+    }
+}
 SettingsValues SettingsValues::load() {
     SettingsValues v;
     const auto mode = GetPrivateProfileIntW(L"SET", L"DarkMode", 2, iniPath().c_str());
@@ -101,6 +115,8 @@ SettingsValues SettingsValues::load() {
     v.timeout = readSetting(L"StopTimeoutSec", v.timeout.c_str());
     v.stateFile = stateFilesEnabled();
     v.passthrough = passthroughEnabled();
+    v.dataBroadcast = dataBroadcastEnabled();
+    takeDataBroadcastOptions(v.tsOptions, v.dataBroadcast);
     return v;
 }
 void SettingsValues::validate() const {
@@ -138,6 +154,6 @@ void SettingsValues::save() const {
         {L"EncoderOptions", encoderOptions}, {L"TsreplaceOptions", tsOptions},
         {L"BuiltinEncoder", backendNames[static_cast<int>(backend)]}, {L"BuiltinBitrateKbps", bitrate}, {L"BuiltinGop", gop}, {L"BuiltinThreads", threads},
         {L"QueueMiB", queue}, {L"StopTimeoutSec", timeout}, {L"WriteStateFile", stateFile ? L"1" : L"0"},
-        {L"PassthroughNonMpeg2", passthrough ? L"1" : L"0"}});
+        {L"PassthroughNonMpeg2", passthrough ? L"1" : L"0"}, {L"SaveDataBroadcast", dataBroadcast ? L"1" : L"0"}});
 }
 }

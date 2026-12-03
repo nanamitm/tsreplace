@@ -28,13 +28,13 @@ int wmain() {
         { std::ofstream file(directory / L"TSReplacHost.exe"); file << "test"; }
         { std::ofstream file(directory / L"外部 encoder.exe"); file << "test"; }
         auto values = SettingsValues::load();
-        check(values.builtin && values.backend == BuiltinBackend::Auto && !values.stateFile && values.passthrough && values.bitrate == L"4000" && values.darkMode == 2, "missing INI defaults");
+        check(values.builtin && values.backend == BuiltinBackend::Auto && !values.stateFile && values.passthrough && values.dataBroadcast && values.bitrate == L"4000" && values.darkMode == 2, "missing INI defaults");
         check(!fs::exists(iniPath()), "opening settings must not create the INI");
         values.save();
         auto saved = bytes(iniPath());
         check(saved.size() >= 2 && static_cast<unsigned char>(saved[0]) == 0xff && static_cast<unsigned char>(saved[1]) == 0xfe, "new INI must be UTF-16LE");
         Config backend;
-        check(backend.useBuiltin && backend.builtin.backend == BuiltinBackend::Auto && backend.builtin.bitrateKbps == 4000 && !backend.writeStateFile && backend.passthrough, "GUI defaults match backend");
+        check(backend.useBuiltin && backend.builtin.backend == BuiltinBackend::Auto && backend.builtin.bitrateKbps == 4000 && !backend.writeStateFile && backend.passthrough && backend.dataBroadcast, "GUI defaults match backend");
 
         // Preserve user comments, keys and sections while migrating a UTF-8 INI to UTF-16.
         { std::ofstream file(iniPath(), std::ios::binary | std::ios::trunc); file << "; 設定メモ\r\n[SET]\r\nUnknownKey=keep\r\n[OTHER]\r\n日本語=保持\r\n"; }
@@ -45,6 +45,7 @@ int wmain() {
         values.encoderOptions = L"-i - -o -";
         values.stateFile = true;
         values.passthrough = false;
+        values.dataBroadcast = false;
         values.bitrate = L"1200";
         values.gop = L"90";
         values.threads = L"2";
@@ -53,7 +54,7 @@ int wmain() {
         values.tsOptions = L"--service 101";
         values.save();
         auto roundTrip = SettingsValues::load();
-        check(!roundTrip.builtin && roundTrip.encoder == values.encoder && roundTrip.stateFile && !roundTrip.passthrough && !Config().passthrough && roundTrip.darkMode == 1, "external encoder and Unicode path round trip");
+        check(!roundTrip.builtin && roundTrip.encoder == values.encoder && roundTrip.stateFile && !roundTrip.passthrough && !Config().passthrough && !roundTrip.dataBroadcast && !Config().dataBroadcast && roundTrip.darkMode == 1, "external encoder and Unicode path round trip");
         check(roundTrip.bitrate == L"1200" && roundTrip.gop == L"90" && roundTrip.threads == L"2" && roundTrip.queue == L"128" && roundTrip.timeout == L"90", "all numeric settings round trip");
         check(readSetting(L"UnknownKey", L"") == L"keep", "unknown SET key preserved");
         wchar_t extra[80]{};
@@ -64,6 +65,20 @@ int wmain() {
         check(text.find(L"; 設定メモ") != std::wstring::npos, "comments preserved");
         Config external;
         check(!external.useBuiltin && external.encoder == directory / values.encoder && external.writeStateFile, "saved settings usable by Host");
+
+        // Options written by hand before the check box existed move into it when the dialog loads them.
+        struct { const wchar_t* before; const wchar_t* after; bool key, data; } moved[] = {
+            {L"--remove-typed", L"", true, false}, {L"--service 101 --remove-typed", L"--service 101", true, false},
+            {L"--remove-typed  --service 101", L"--service 101", true, false}, {L"-s 1 --no-remove-typed --preroll 5", L"-s 1 --preroll 5", false, true},
+            {L"--remove-typed --no-remove-typed", L"", true, true}, {L"--service 101", L"--service 101", false, false},
+            {L"--cut-list \"a --remove-typed b\"  -s 1", L"--cut-list \"a --remove-typed b\"  -s 1", true, true}};
+        for (const auto& item : moved) {
+            WritePrivateProfileStringW(L"SET", L"TsreplaceOptions", item.before, iniPath().c_str());
+            WritePrivateProfileStringW(L"SET", L"SaveDataBroadcast", item.key ? L"1" : L"0", iniPath().c_str());
+            const auto loaded = SettingsValues::load();
+            check(loaded.tsOptions == item.after && loaded.dataBroadcast == item.data, "data broadcasting options move into the check box");
+        }
+        values.save();
 
         // The profile API strips a surrounding pair of quotes when reading.
         for (const auto* options : {L"\"C:\\my dir\\enc.py\" -o \"C:\\x y\"", L"\"quoted\"", L"'a' 'b'", L"-i - -o \"x y\""}) {

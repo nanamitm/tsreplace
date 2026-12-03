@@ -48,6 +48,9 @@ inline bool stateFilesEnabled() {
 inline bool passthroughEnabled() {
     return GetPrivateProfileIntW(L"SET", L"PassthroughNonMpeg2", 1, iniPath().c_str()) != 0;
 }
+inline bool dataBroadcastEnabled() {
+    return GetPrivateProfileIntW(L"SET", L"SaveDataBroadcast", 1, iniPath().c_str()) != 0;
+}
 inline std::wstring readSetting(const wchar_t* key, const wchar_t* fallback) {
     std::vector<wchar_t> value(32768);
     DWORD n = GetPrivateProfileStringW(L"SET", key, fallback, value.data(), static_cast<DWORD>(value.size()), iniPath().c_str());
@@ -118,9 +121,11 @@ struct Config {
     bool useBuiltin = false;
     bool writeStateFile = false;
     bool passthrough = true; // Store video other than MPEG-2 without re-encoding it.
+    bool dataBroadcast = true; // --(no-)remove-typed in TsreplaceOptions takes precedence.
     Config() {
         writeStateFile = stateFilesEnabled();
         passthrough = passthroughEnabled();
+        dataBroadcast = dataBroadcastEnabled();
         auto encoderPath = readSetting(L"EncoderPath", L"");
         useBuiltin = encoderPath.empty();
         if (!useBuiltin) encoder = resolve(encoderPath);

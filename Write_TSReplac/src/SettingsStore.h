@@ -8,7 +8,7 @@ struct InvalidSetting {
     std::wstring message;
 };
 struct SettingsValues {
-    bool builtin = true, stateFile = false, passthrough = true;
+    bool builtin = true, stateFile = false, passthrough = true, dataBroadcast = true;
     BuiltinBackend backend = BuiltinBackend::Auto;
     int darkMode = 2; // WWWC values: 0 light, 1 dark, 2 follow Windows.
     std::wstring host = L"TSReplacHost.exe", encoder, encoderOptions = defaultEncoderOptions, tsOptions;

@@ -149,6 +149,61 @@ def pmt_streams(data):
     return streams
 
 
+def crc32_mpeg(data):
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8): crc = (crc << 1 ^ (0x04c11db7 if crc & 0x80000000 else 0)) & 0xffffffff
+    return crc.to_bytes(4, "big")
+
+
+def add_data_broadcast(data, pid=0x140):
+    """Announce a type-D stream in every PMT (PID 0x1000) and put a packet of it after each 50 packets."""
+    output, counter = bytearray(), 0
+    for pos in range(0, len(data), 188):
+        packet = data[pos:pos + 188]
+        if (packet[1] & 31) << 8 | packet[2] == 0x1000:
+            assert packet[1] & 0x40 and packet[3] & 0x30 == 0x10 and packet[4] == 0
+            length = (packet[6] & 15) << 8 | packet[7]
+            section = bytearray(packet[5:5 + 3 + length - 4]) + bytes([0x0d, 0xe0 | pid >> 8, pid & 255, 0xf0, 0])
+            section[1:3] = (0xb000 | length + 5).to_bytes(2, "big")
+            packet = (packet[:5] + section + crc32_mpeg(section)).ljust(188, b"\xff")
+        output += packet
+        if pos // 188 % 50 == 49:
+            output += bytes([0x47, pid >> 8, pid & 255, 0x10 | counter & 15]) + bytes([counter & 255]) * 184
+            counter += 1
+    return bytes(output)
+
+
+def data_broadcast(ffmpeg, host, runtime, sources):
+    """SaveDataBroadcast=0 removes type-D packets and their PMT entry, with and without re-encoding."""
+    for name, source in (("mpeg2", sources[0]), ("h264", runtime / "h264.ts")):
+        data = add_data_broadcast(source.read_bytes())
+        assert pmt_streams(data)[0x140] == 0x0d
+        for case, kept, settings in (("default", True, {}), ("off", False, dict(SaveDataBroadcast=0)),
+                                     ("option-removes", False, dict(SaveDataBroadcast=1, TsreplaceOptions="--service 101 --remove-typed")),
+                                     ("option-keeps", True, dict(SaveDataBroadcast=0, TsreplaceOptions="--service 101 --no-remove-typed"))):
+            configure(runtime, **settings)
+            target = runtime / f"data-{name}-{case}.ts"
+            target.unlink(missing_ok=True)
+            api = Api(runtime / "Write_TSReplac.dll")
+            control = api.create()
+            assert api.StartSave(control, str(target), 0, 0)
+            api.feed(control, data)
+            assert api.StopSave(control)
+            assert api.DeleteCtrl(control)
+            wait(host, target)
+            output = target.read_bytes()
+            log = Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
+            assert ("Data broadcasting: not stored" in log) != kept, log
+            assert pmt_streams(output) == {0x100: 0x1b, 0x101: 0x0f, 0x102: 0x0f, **({0x140: 0x0d} if kept else {})}
+            assert audio_packets(output, 0x140) == (audio_packets(data, 0x140) if kept else audio_packets(b"", 0x140)), case
+            for pid in (0x101, 0x102): assert audio_packets(output, pid) == audio_packets(data, pid), (case, hex(pid))
+            assert video_pts(ffmpeg, target) == video_pts(ffmpeg, source), case
+            if name == "h264" and kept: assert output == data
+        print(f"PASS data broadcasting {name}: kept by default, removed on request, video and audio unchanged", flush=True)
+
+
 def other_codecs(ffmpeg, host, runtime, mpeg2):
     """H.264/HEVC input is stored unchanged by default, and re-encoded correctly on request."""
     api = Api(runtime / "Write_TSReplac.dll")
@@ -378,6 +433,7 @@ def main():
     print(f"PASS parallel/restart/DeleteCtrl: first stop_ms={stop_ms:.1f}", flush=True)
     damaged_inputs(args.ffmpeg, host, runtime, sources)
     other_codecs(args.ffmpeg, host, runtime, sources[1])
+    data_broadcast(args.ffmpeg, host, runtime, sources)
     real_time(args.ffmpeg, host, runtime)
     gpu_encoders(args.ffmpeg, host, runtime, sources)
     # State files are optional; normal encoding and file finalization must be identical.

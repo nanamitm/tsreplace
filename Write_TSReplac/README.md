@@ -33,13 +33,14 @@ BuiltinBitrateKbps=4000
 BuiltinGop=60
 BuiltinThreads=0
 PassthroughNonMpeg2=1
+SaveDataBroadcast=1
 QueueMiB=64
 StopTimeoutSec=60
 WriteStateFile=0
 DarkMode=2
 ```
 
-`HostPath`と`EncoderPath`の相対パスはINIのあるフォルダーが基準です。パス値自体を引用符で囲まないでください。日本語を含む設定はUTF-16 LE（BOM付き）で保存します。設定ボタンで専用のGUIを開きます。内蔵／外部エンコーダの選択、EXEの参照、MPEG-2以外の映像の扱い、各数値・引数・状態ファイル出力を編集できます。「OK」で保存し、「キャンセル」では変更しません。「既定値に戻す」も「OK」を押すまでは保存しません。数値範囲やEXEパスを検証し、既存のコメント・未対応キー・別セクションを保持してUTF-16 LEのINIへ保存します。設定は録画開始時に読み込みます。旧`TsreplacePath`は使用しません。
+`HostPath`と`EncoderPath`の相対パスはINIのあるフォルダーが基準です。パス値自体を引用符で囲まないでください。日本語を含む設定はUTF-16 LE（BOM付き）で保存します。設定ボタンで専用のGUIを開きます。内蔵／外部エンコーダの選択、EXEの参照、MPEG-2以外の映像の扱い、データ放送の保存の有無、各数値・引数・状態ファイル出力を編集できます。「OK」で保存し、「キャンセル」では変更しません。「既定値に戻す」も「OK」を押すまでは保存しません。数値範囲やEXEパスを検証し、既存のコメント・未対応キー・別セクションを保持してUTF-16 LEのINIへ保存します。設定は録画開始時に読み込みます。旧`TsreplacePath`は使用しません。
 
 画面右上の「表示」から「Windowsに合わせる／ライト／ダーク」を選べます。選択すると画面上で即時に切り替わり、「OK」で保存します。`DarkMode`はwwwcと同じ値（0=ライト、1=ダーク、2=Windowsに合わせる）で、既定は2です。Windows設定の変更にも追従し、ハイコントラスト時はシステム配色を優先します。
 
@@ -83,7 +84,13 @@ EncoderOptions=-y -f mpegts -i - -copyts -start_at_zero -map 0:v:0 -vf yadif -an
 
 指定した外部エンコーダが存在しなければ開始に失敗します。内蔵経路への自動切り替えは行いません。
 
-`TsreplaceOptions`は`--service 101`、`--remove-typed`などの処理設定に使用します。`-i/-o/-r/-e`と長い形式はプラグインが管理するため指定できません。Hostでは長い形式と`-s`を使用できます。内蔵経路では`--cut-list`、`--replace-delay`、`--end-at-replace-eof`を指定できません。HDR/10bitの階調変換は対象外です。
+`TsreplaceOptions`は`--service 101`などの処理設定に使用します。`-i/-o/-r/-e`と長い形式はプラグインが管理するため指定できません。Hostでは長い形式と`-s`を使用できます。内蔵経路では`--cut-list`、`--replace-delay`、`--end-at-replace-eof`を指定できません。HDR/10bitの階調変換は対象外です。
+
+### データ放送
+
+データ放送（PMTのstream typeが`0x0D`のPID）は、既定（`SaveDataBroadcast=1`）ではそのまま保存します。`SaveDataBroadcast=0`にするか、GUIの「データ放送も保存する」を外すと、パケットとPMTの項目を取り除きます。映像・音声・字幕・番組情報は残ります。パススルーでも有効です。
+
+`TsreplaceOptions`に`--remove-typed`または`--no-remove-typed`があれば、そちらを優先します。GUIで設定を開くと、この2つの引数はチェックボックスへ移され、保存時に引数から取り除かれます。
 
 ### MPEG-2以外の映像（パススルー）
 
@@ -91,7 +98,7 @@ EncoderOptions=-y -f mpegts -i - -copyts -start_at_zero -map 0:v:0 -vf yadif -an
 
 - 映像の種類は、録画開始後に最初に受信したPMTで1回だけ判定し、結果を`.tsreplace.log`に記録します。録画の途中で種類が変わっても切り替えません。
 - `QueueMiB`の半分まで受信してもPMTが見つからない場合は、録画を失わないようにパススルーで保存します。
-- パススルーでも`--service`によるサービスの選択と`--remove-typed`は有効です。`--cut-list`、`--replace-delay`、`--end-at-replace-eof`は無視し、ログに`WARNING`を記録します。
+- パススルーでも`--service`によるサービスの選択とデータ放送の除去は有効です。`--cut-list`、`--replace-delay`、`--end-at-replace-eof`は無視し、ログに`WARNING`を記録します。
 - `PassthroughNonMpeg2=0`にすると、従来どおり入力の種類にかかわらず再エンコードします。出力のPMTには、再エンコード後の映像の種類を記録します（単体CLIも同じ）。
 
 ### 壊れた入力
@@ -160,7 +167,7 @@ CTestは実際のDLL/Hostを使い、ABI、並列コントロール、ファイ�
 python scripts/test_recording_host.py --plugin <Write_TSReplac.dll> --host <TSReplacHost.exe> --ffmpeg <検証用ffmpeg.exe>
 ```
 
-プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。GPUを隠した状態での`auto`の切り替えも確認し、NVENCやAMFが使えるPCではその出力も検証します。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
+プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、データ放送の保存・除去を切り替えられること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。GPUを隠した状態での`auto`の切り替えも確認し、NVENCやAMFが使えるPCではその出力も検証します。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
 
 ## ライセンス
 

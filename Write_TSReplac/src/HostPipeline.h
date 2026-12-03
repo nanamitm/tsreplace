@@ -282,6 +282,7 @@ private:
     }
     bool parseOptions() {
         params.input = L"-"; params.output = L"-";
+        params.removeTypeD = !config->dataBroadcast;
         int argc = 0;
         auto text = L"core " + config->options;
         auto argv = CommandLineToArgvW(text.c_str(), &argc);
@@ -302,6 +303,7 @@ private:
         try {
             if (!reason.empty()) note("Input: " + reason + "\r\n");
             probe.reset();
+            if (params.removeTypeD) note("Data broadcasting: not stored\r\n");
             if (passthrough) {
                 note("Video: passthrough, stored without re-encoding\r\n");
                 if (!params.cutList.empty() || params.replaceDelay != 0 || params.endAtReplaceEOF)
