@@ -8,6 +8,8 @@ EncoderOptions=
 BuiltinBitrateKbps=4000
 BuiltinGop=60
 BuiltinThreads=0
+; 1 = store video other than MPEG-2 (H.264/HEVC) without re-encoding it (default), 0 = always re-encode.
+PassthroughNonMpeg2=1
 QueueMiB=64
 StopTimeoutSec=60
 ; Optional state file for --wait. Disabled by default.

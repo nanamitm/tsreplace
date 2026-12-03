@@ -221,7 +221,7 @@ struct TSRReplaceParams {
     bool removeNonTargetService;
     int selectService;
     bool copyFileTs;
-
+    bool passthroughVideo; // 映像を置換せず、入力の映像をそのまま出力する (置換映像・カット・置換遅延とは併用しない)
 
     TSRReplaceParams();
 };
@@ -376,6 +376,7 @@ protected:
     bool m_addHeaders; // ヘッダの挿入
     bool m_removeTypeD; // データの削除
     bool m_removeNonTargetService; // 非対象serviceの削除
+    bool m_passthroughVideo;       // 映像を置換せず、そのまま出力する
     int m_selectService; // 出力するserviceの番号
     bool m_copyFileTs; // ファイルのタイムスタンプをコピー
     TSRCutTimeline m_cut; // CM カット用のタイムライン

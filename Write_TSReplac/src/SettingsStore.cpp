@@ -99,6 +99,7 @@ SettingsValues SettingsValues::load() {
     v.queue = readSetting(L"QueueMiB", v.queue.c_str());
     v.timeout = readSetting(L"StopTimeoutSec", v.timeout.c_str());
     v.stateFile = stateFilesEnabled();
+    v.passthrough = passthroughEnabled();
     return v;
 }
 void SettingsValues::validate() const {
@@ -135,6 +136,7 @@ void SettingsValues::save() const {
     writeSettings({{L"DarkMode", std::to_wstring(darkMode)}, {L"HostPath", host}, {L"EncoderPath", builtin ? L"" : encoder},
         {L"EncoderOptions", encoderOptions}, {L"TsreplaceOptions", tsOptions},
         {L"BuiltinBitrateKbps", bitrate}, {L"BuiltinGop", gop}, {L"BuiltinThreads", threads},
-        {L"QueueMiB", queue}, {L"StopTimeoutSec", timeout}, {L"WriteStateFile", stateFile ? L"1" : L"0"}});
+        {L"QueueMiB", queue}, {L"StopTimeoutSec", timeout}, {L"WriteStateFile", stateFile ? L"1" : L"0"},
+        {L"PassthroughNonMpeg2", passthrough ? L"1" : L"0"}});
 }
 }

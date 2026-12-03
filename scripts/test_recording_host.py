@@ -135,6 +135,78 @@ def damaged_inputs(ffmpeg, host, runtime, sources):
         print(f"PASS damaged input {name}: wait={code}, {len(pts)} video frames, all audio kept", flush=True)
 
 
+def pmt_streams(data):
+    """Map elementary PIDs to the stream types announced by the first PMT (PID 0x1000)."""
+    table = next(data[pos + 5:pos + 188] for pos in range(0, len(data), 188)
+                 if (data[pos + 1] & 31) << 8 | data[pos + 2] == 0x1000 and data[pos + 1] & 0x40)
+    end = 3 + ((table[1] & 15) << 8 | table[2]) - 4
+    pos, streams = 12 + ((table[10] & 3) << 8 | table[11]), {}
+    while pos + 4 < end:
+        streams[(table[pos + 1] & 31) << 8 | table[pos + 2]] = table[pos]
+        pos += 5 + ((table[pos + 3] & 3) << 8 | table[pos + 4])
+    return streams
+
+
+def other_codecs(ffmpeg, host, runtime, mpeg2):
+    """H.264/HEVC input is stored unchanged by default, and re-encoded correctly on request."""
+    api = Api(runtime / "Write_TSReplac.dll")
+
+    def record(name, data, **settings):
+        configure(runtime, **settings)
+        target = runtime / f"codec-{name}.ts"
+        target.unlink(missing_ok=True)
+        control = api.create()
+        assert api.StartSave(control, str(target), 0, 0)
+        api.feed(control, data)
+        assert api.StopSave(control)
+        assert api.DeleteCtrl(control)
+        wait(host, target)
+        log = Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
+        return target, log
+
+    inputs = {}
+    for name, encoder in (("h264", ["-c:v", "libx264", "-preset", "veryfast", "-flags", "+ilme+ildct", "-x264-params", "tff=1"]),
+                          ("hevc", ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error"])):
+        source = runtime / f"{name}.ts"
+        run([ffmpeg, "-v", "error", "-y", "-i", mpeg2, "-map", "0:v", "-map", "0:a", "-c:a", "copy", *encoder,
+             "-b:v", "5M", "-g", "30", "-mpegts_service_id", "101", "-f", "mpegts", source])
+        inputs[name] = source
+    for name, source in inputs.items():
+        data = source.read_bytes()
+        target, log = record(f"{name}-passthrough", data)
+        assert "Video: passthrough" in log and target.read_bytes() == data, log
+        # The external encoder must not even be started.
+        target, log = record(f"{name}-passthrough-external", data, EncoderPath=sys.executable, EncoderOptions="-c exit(1)",
+                             TsreplaceOptions="--service 101 --replace-delay 1000")
+        assert "are ignored without re-encoding" in log and target.read_bytes() == data, log
+        target, log = record(f"{name}-remove-typed", data, TsreplaceOptions="--service 101 --remove-typed")
+        output = target.read_bytes()
+        assert pmt_streams(output) == pmt_streams(data)
+        for pid in (0x100, 0x101, 0x102): assert audio_packets(output, pid) == audio_packets(data, pid), (name, hex(pid))
+        print(f"PASS {name} passthrough: byte-identical recording, options and PMT kept", flush=True)
+    null = bytes([0x47, 0x1f, 0xff, 0x10]) + b"\xff" * 184
+    data = inputs["h264"].read_bytes()
+    target, log = record("late-pmt", null * 5000 + data)
+    assert "H.264 video" in log and target.read_bytes() == null * 5000 + data, log
+    # Without a PMT in half of the queue the recording is kept as it is instead of being lost.
+    data = null * (9 * 1024 * 1024 // 188) + data
+    target, log = record("missing-pmt", data, QueueMiB=16)
+    assert "no PMT found" in log and target.read_bytes() == data, log
+    # MPEG-2 is still encoded although its PMT arrives late.
+    target, log = record("late-mpeg2", null * 5000 + mpeg2.read_bytes())
+    assert "MPEG-2 video" in log and "passthrough" not in log, log
+    assert pmt_streams(target.read_bytes())[0x100] == 0x1b
+    validate(ffmpeg, mpeg2, target)
+    hevc = subprocess.list2cmdline(["-y", "-f", "mpegts", "-i", "-", "-copyts", "-start_at_zero", "-map", "0:v:0", "-an", "-c:v", "libx265",
+                                    "-preset", "ultrafast", "-x265-params", "log-level=error", "-b:v", "1M", "-g", "30", "-f", "mpegts", "-"])
+    for name, codec, settings in (("h264", 0x1b, {}), ("hevc", 0x1b, {}),
+                                  ("h264", 0x24, dict(EncoderPath=ffmpeg, EncoderOptions=hevc))):
+        target, log = record(f"{name}-to-{codec:#x}", inputs[name].read_bytes(), PassthroughNonMpeg2=0, **settings)
+        assert "passthrough" not in log
+        assert pmt_streams(target.read_bytes()) == {0x100: codec, 0x101: 0x0f, 0x102: 0x0f}
+        validate(ffmpeg, inputs[name], target)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin", type=Path, required=True)
@@ -187,6 +259,7 @@ def main():
         validate(args.ffmpeg, source, path)
     print(f"PASS parallel/restart/DeleteCtrl: first stop_ms={stop_ms:.1f}", flush=True)
     damaged_inputs(args.ffmpeg, host, runtime, sources)
+    other_codecs(args.ffmpeg, host, runtime, sources[1])
     # State files are optional; normal encoding and file finalization must be identical.
     for value, suffix in ((None, "default-off"), (0, "explicit-off")):
         configure(runtime, WriteStateFile=value)

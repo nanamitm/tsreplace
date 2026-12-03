@@ -21,6 +21,8 @@ public:
         stopping = false;
         accepted = sent = produced = 0;
         encoderAbort = false;
+        launched = false;
+        encoding = config->useBuiltin;
         abortEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (!abortEvent) return false;
         savePath.clear();
@@ -37,27 +39,19 @@ public:
         log.reset(CreateFileW((savePath + L".tsreplace.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (!log) { output.reset(); return false; }
         note("Starting embedded tsreplace core; input accounting uses original TS bytes.\r\n");
-        if (config->useBuiltin) {
-            note("Encoder: built-in static FFmpeg / OpenH264, " + std::to_string(config->builtin.bitrateKbps) + " kbit/s\r\n");
-            static std::atomic<unsigned long> pipeId{0};
-            replacementName = L"\\\\.\\pipe\\Write_TSReplac_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++pipeId);
-            replacement.reset(CreateNamedPipeW(replacementName.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 262144, 0, 0, nullptr));
-            if (!replacement) { fail("Create replacement pipe failed", GetLastError()); finishResources(); return false; }
-        }
-        if (!launch()) {
-            fail("Failed to start embedded tsreplace core/pipes", GetLastError());
+        params = TSRReplaceParams();
+        if (!parseOptions()) {
+            fail("Invalid tsreplace options", 0);
             finishResources();
             return false;
         }
         active = true;
-        try {
-            sender = std::thread([this] { guarded([this] { sendLoop(); }); });
-            receiver = std::thread([this] { guarded([this] { receiveLoop(); }); });
-
-            if (config->useBuiltin) encoderThread = std::thread([this] { encodeLoop(); });
-        } catch (...) {
-            fail("Failed to create worker thread", 0);
+        if (config->passthrough) {
+            // The codec is only known once a PMT arrives, so add() starts the workers.
+            probe = std::make_unique<Probe>(params.selectService);
+            return true;
+        }
+        if (!begin(false)) {
             stop();
             return false;
         }
@@ -67,20 +61,20 @@ public:
         if (!consumed) return false;
         *consumed = 0;
         if (!active || !data || !size || failed) return false;
-        if (WaitForSingleObject(coreDone.value, 0) != WAIT_TIMEOUT) {
+        if (launched && WaitForSingleObject(coreDone.value, 0) != WAIT_TIMEOUT) {
             fail("Embedded tsreplace core exited before input EOF", 0);
             return false;
         }
         std::unique_lock<std::mutex> lock(queueMutex);
         if (stopping || failed) return false;
-        if (size > config->capacity - queued || (config->useBuiltin && size > config->capacity - encoderQueued)) {
+        if (size > config->capacity - queued || (encoding && size > config->capacity - encoderQueued)) {
             lock.unlock();
             fail("Input queue full; recording cannot keep up", 0);
             return false;
         }
         auto block = std::make_shared<std::vector<BYTE>>(data, data + size);
         queue.emplace_back(block);
-        if (config->useBuiltin) {
+        if (encoding) {
             try { encoderQueue.emplace_back(block); }
             catch (...) { queue.pop_back(); throw; }
             encoderQueued += size;
@@ -88,12 +82,19 @@ public:
         queued += size;
         accepted += size;
         *consumed = size;
+        const size_t waiting = queued;
         lock.unlock();
+        if (probe) {
+            // The block is already accepted. A failure here is reported by the next call and by stop().
+            if (probe->feed(*block)) begin(!probe->mpeg2(), probe->describe());
+            else if (waiting >= config->capacity / 2) begin(true, "no PMT found in the first " + std::to_string(waiting) + " bytes");
+        }
         queueChanged.notify_all();
         return true;
     }
     bool stop() {
         if (!active) return !failed;
+        if (probe && !failed) begin(true, "no PMT found before the recording ended");
         const ULONGLONG stopStarted = GetTickCount64();
         size_t pendingInput = 0, pendingEncoder = 0;
         {
@@ -126,15 +127,15 @@ public:
         if (!waitThread(encoderThread, deadline)) { fail("Timeout draining built-in encoder", 0); abortWorkers(); }
         if (encoderThread.joinable()) encoderThread.join();
         const ULONGLONG encoderMs = finishPhase();
-        DWORD remaining = timeLeft(deadline);
-        if (WaitForSingleObject(coreDone.value, remaining) != WAIT_OBJECT_0) {
-            fail("Timeout waiting for tsreplace", 0);
-            abortWorkers();
+        if (coreThread.joinable()) { // Not running if starting it failed.
+            if (WaitForSingleObject(coreDone.value, timeLeft(deadline)) != WAIT_OBJECT_0) {
+                fail("Timeout waiting for tsreplace", 0);
+                abortWorkers();
+            }
+            const DWORD exitCode = coreExit.load();
+            if (exitCode != 0) fail("tsreplace returned nonzero exit code", exitCode);
+            coreThread.join();
         }
-        DWORD exitCode = STILL_ACTIVE;
-        exitCode = coreExit.load();
-        if (exitCode != 0) fail("tsreplace returned nonzero exit code", exitCode);
-        if (coreThread.joinable()) coreThread.join();
         const ULONGLONG processMs = finishPhase();
         const bool outputDone = waitThread(receiver, deadline);
         const ULONGLONG outputMs = finishPhase();
@@ -191,7 +192,40 @@ public:
     DWORD stopTimeout() const { return config->timeout; }
     const std::wstring& path() const { return savePath; }
 private:
+    // Finds the video codec of the recorded service with the same parser as the core.
+    class Probe {
+    public:
+        explicit Probe(int selectService) {
+            splitter.init(nullptr);
+            demuxer.init(nullptr, selectService);
+        }
+        bool feed(std::vector<BYTE> data) { // By value: the splitter takes a mutable buffer.
+            auto [error, packets] = splitter.split(data.data(), data.size());
+            for (const auto& packet : packets) {
+                demuxer.parse(packet.get());
+                if (demuxer.service()) return true;
+            }
+            return false;
+        }
+        bool mpeg2() const {
+            const auto& video = demuxer.service()->vid.stream;
+            return video.pid != 0 && video.type == RGYTSStreamType::H262_VIDEO;
+        }
+        std::string describe() const {
+            const auto& video = demuxer.service()->vid.stream;
+            if (!video.pid) return "no MPEG-2/H.264/HEVC video in the PMT";
+            const char* codec = video.type == RGYTSStreamType::H262_VIDEO ? "MPEG-2" : video.type == RGYTSStreamType::H264_VIDEO ? "H.264" : "HEVC";
+            return std::string(codec) + " video, PID " + std::to_string(video.pid);
+        }
+    private:
+        RGYTSPacketSplitter splitter;
+        RGYTSDemuxer demuxer;
+    };
     std::unique_ptr<Config> config;
+    TSRReplaceParams params;
+    std::unique_ptr<Probe> probe; // Set until the codec is known; the workers are not running yet.
+    bool launched = false;
+    bool encoding = false; // Input is also queued for the built-in encoder. Changed under queueMutex.
     Handle coreDone, input, stream, output, log, replacement, abortEvent;
     std::thread sender, receiver, encoderThread, coreThread;
     std::atomic<DWORD> coreExit{STILL_ACTIVE};
@@ -241,20 +275,12 @@ private:
     void finishResources(bool closeLog = true) {
         coreDone.reset(); input.reset(); stream.reset(); output.reset();
         if (closeLog) log.reset();
-        replacement.reset(); abortEvent.reset();
+        replacement.reset(); abortEvent.reset(); probe.reset();
         std::lock_guard<std::mutex> lock(queueMutex);
         queue.clear(); queued = 0;
         encoderQueue.clear(); encoderBlock.reset(); encoderQueued = encoderOffset = 0;
     }
-    bool launch() {
-        HANDLE rd = nullptr, wr = nullptr;
-        if (!CreatePipe(&rd, &wr, nullptr, 65536)) return false;
-        Handle coreIn(rd); input.reset(wr);
-        if (!CreatePipe(&rd, &wr, nullptr, 65536)) return false;
-        stream.reset(rd); Handle coreOut(wr);
-        coreDone.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!coreDone) return false;
-        TSRReplaceParams params;
+    bool parseOptions() {
         params.input = L"-"; params.output = L"-";
         int argc = 0;
         auto text = L"core " + config->options;
@@ -269,14 +295,62 @@ private:
             if (option.rfind(L"--", 0) != 0 || ParseOneOption(option.c_str() + 2, args.data(), i, argc, params)) { valid = false; break; }
         }
         LocalFree(argv);
-        if (!valid) return false;
-        if (config->useBuiltin) {
+        return valid;
+    }
+    // Starts the workers once it is known whether the video is stored as it is.
+    bool begin(bool passthrough, const std::string& reason = "") noexcept {
+        try {
+            if (!reason.empty()) note("Input: " + reason + "\r\n");
+            probe.reset();
+            if (passthrough) {
+                note("Video: passthrough, stored without re-encoding\r\n");
+                if (!params.cutList.empty() || params.replaceDelay != 0 || params.endAtReplaceEOF)
+                    note("WARNING: --cut-list, --replace-delay and --end-at-replace-eof are ignored without re-encoding\r\n");
+                params.cutList.clear();
+                params.replaceDelay = 0;
+                params.endAtReplaceEOF = false;
+                params.passthroughVideo = true;
+                std::lock_guard<std::mutex> lock(queueMutex);
+                encoding = false;
+                encoderQueue.clear();
+                encoderQueued = 0;
+            } else if (encoding) {
+                note("Encoder: built-in static FFmpeg / OpenH264, " + std::to_string(config->builtin.bitrateKbps) + " kbit/s\r\n");
+                static std::atomic<unsigned long> pipeId{0};
+                replacementName = L"\\\\.\\pipe\\Write_TSReplac_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++pipeId);
+                replacement.reset(CreateNamedPipeW(replacementName.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 262144, 0, 0, nullptr));
+                if (!replacement) { fail("Create replacement pipe failed", GetLastError()); return false; }
+            }
+            if (!launch(passthrough)) { fail("Failed to start embedded tsreplace core/pipes", GetLastError()); return false; }
+            launched = true;
+            sender = std::thread([this] { guarded([this] { sendLoop(); }); });
+            receiver = std::thread([this] { guarded([this] { receiveLoop(); }); });
+            if (encoding) encoderThread = std::thread([this] { encodeLoop(); });
+            return true;
+        } catch (...) {
+            guarded([this] { fail("Failed to start recording workers", 0); });
+            return false;
+        }
+    }
+    bool launch(bool passthrough) {
+        HANDLE rd = nullptr, wr = nullptr;
+        if (!CreatePipe(&rd, &wr, nullptr, 65536)) return false;
+        Handle coreIn(rd); input.reset(wr);
+        if (!CreatePipe(&rd, &wr, nullptr, 65536)) return false;
+        stream.reset(rd); Handle coreOut(wr);
+        coreDone.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!coreDone) return false;
+        if (passthrough) {
+            // No replacement video and no encoder.
+        } else if (config->useBuiltin) {
             params.replacefile = replacementName;
             params.replacefileformat = L"mpegts";
             params.drainReplaceEOF = true;
         } else {
             params.encoderPath = config->encoder.native();
             auto line = L"encoder " + config->encoderOptions;
+            int argc = 0;
             auto encArgs = CommandLineToArgvW(line.c_str(), &argc);
             if (!encArgs) return false;
             for (int i = 1; i < argc; ++i) params.encoderArgs.emplace_back(encArgs[i]);
@@ -293,7 +367,7 @@ private:
         if (!params.outputStream) { _close(outFd); fclose(params.inputStream); return false; }
         coreExit = STILL_ACTIVE;
         try {
-            coreThread = std::thread([this, params] {
+            coreThread = std::thread([this, params = params] {
                 DWORD result = 1;
                 try {
                     TSReplace core;

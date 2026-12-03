@@ -187,7 +187,8 @@ TSRReplaceParams::TSRReplaceParams() :
     removeTypeDExplicitlyDisabled(false),
     removeNonTargetService(true),
     selectService(0),
-    copyFileTs(false) {
+    copyFileTs(false),
+    passthroughVideo(false) {
 }
 
 
@@ -1042,6 +1043,7 @@ TSReplace::TSReplace() :
     m_addHeaders(true),
     m_removeTypeD(false),
     m_removeNonTargetService(true),
+    m_passthroughVideo(false),
     m_selectService(0),
     m_copyFileTs(false),
     m_cut(),
@@ -1169,6 +1171,15 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     m_selectService = prms.selectService;
     m_removeNonTargetService = prms.removeNonTargetService;
     m_copyFileTs = prms.copyFileTs;
+    m_passthroughVideo = prms.passthroughVideo;
+    if (m_passthroughVideo) {
+        if (!prms.replacefile.empty() || !prms.encoderPath.empty() || !prms.cutList.empty() || prms.replaceDelay != 0 || prms.endAtReplaceEOF) {
+            AddMessage(RGY_LOG_ERROR, _T("Video passthrough cannot be used with video replacement, cut list or replace delay.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        m_startupPrerollMs = 0;  // コーデックが変わらないので準備区間は不要
+        m_preAnalysisFin = true; // 置換の起点を求めないので、事前解析用のキューを作らない
+    }
 
     m_replaceFirstPTS = TIMESTAMP_INVALID_VALUE;
     if (!prms.cutList.empty()) {
@@ -1215,7 +1226,9 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
 
     AddMessage(RGY_LOG_INFO, _T("Output  file: \"%s\".\n"), prms.output.c_str());
     AddMessage(RGY_LOG_INFO, _T("Input   file: \"%s\".\n"), prms.input.c_str());
-    if (prms.replacefile.length() > 0) {
+    if (m_passthroughVideo) {
+        AddMessage(RGY_LOG_INFO, _T("Video       : passthrough.\n"));
+    } else if (prms.replacefile.length() > 0) {
         AddMessage(RGY_LOG_INFO, _T("Replace file: \"%s\"%s.\n"), prms.replacefile.c_str(), (prms.replacefileformat.length() > 0) ? strsprintf(_T(" (%s)"), prms.replacefileformat.c_str()).c_str() : _T(""));
     } else {
         AddMessage(RGY_LOG_INFO, _T("Encoder     : \"%s\"\n"), prms.encoderPath.c_str());
@@ -1798,6 +1811,10 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
 
     //const uint8_t video_encode_format = getvideoDecCtrlEncodeFormat(m_videoReplace->getVidCodecPar()->height);
 
+    // 置換対象の映像のPID。入力がMPEG-2でなくても、置換後のコーデックをPMTに反映する必要がある
+    const auto targetService = m_demuxer->service();
+    const int vidPID = m_passthroughVideo ? 0 : (targetService ? targetService->vid.stream.pid : m_vidPIDReplace);
+
     // Create PMT
     std::vector<uint8_t> buf(1, 0);
     buf.insert(buf.end(), table + 0, table + pos); // descriptor まで
@@ -1813,7 +1830,10 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
         const int esPid = ((table[pos + 1] & 0x1f) << 8) | table[pos + 2];
         const int esInfoLength = ((table[pos + 3] & 0x03) << 8) | table[pos + 4];
         
-        if (streamType == RGYTSStreamType::H262_VIDEO) {
+        const bool isVideo = streamType == RGYTSStreamType::H262_VIDEO
+            || streamType == RGYTSStreamType::H264_VIDEO
+            || streamType == RGYTSStreamType::H265_VIDEO;
+        if (isVideo && vidPID > 0 && esPid == vidPID) {
             buf.push_back((uint8_t)m_videoReplace->getVideoStreamType());     // stream typeの上書き
             buf.push_back((uint8_t)((m_vidPIDReplace & 0x1fff) >> 8) | (table[pos + 1] & 0xE0)); // PIDの上書き
             buf.push_back((uint8_t) (m_vidPIDReplace & 0x00ff));                                 // PIDの上書き
@@ -2180,6 +2200,13 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     if (std::count_if(pat->pmt.begin(), pat->pmt.end(), [](const auto& p) { return p.program_number > 0; }) == 1) {
         m_removeNonTargetService = false;
         AddMessage(RGY_LOG_DEBUG, _T("Only 1 service exist, remove non target service = false.\n"));
+    }
+
+    if (m_passthroughVideo) {
+        AddMessage(RGY_LOG_INFO, _T("Target service ID %d, keep vid pid: 0x%04x (%d).\n"), service->programNumber, service->vid.stream.pid, service->vid.stream.pid);
+        m_demuxer->resetPCR();
+        m_demuxer->resetPSICache();
+        return RGY_ERR_NONE;
     }
 
     m_vidPIDReplace = service->vid.stream.pid;
@@ -2642,7 +2669,9 @@ RGY_ERR TSReplace::restruct() {
                                 service->pidPcr);
                             warnedADTSAudioPCR = true;
                         }
-                        if (tspkt->header.PayloadStartFlag) {
+                        if (m_passthroughVideo && !m_removeTypeD) {
+                            writePacket(tspkt.get()); // 内容を変えないので、そのまま出力する
+                        } else if (tspkt->header.PayloadStartFlag) {
                             writeReplacedPMT(ret);
                         }
                         break;
@@ -2682,6 +2711,10 @@ RGY_ERR TSReplace::restruct() {
                         break;
                     }
                     case RGYTSPacketType::VID:
+                        if (m_passthroughVideo) {
+                            writePacket(tspkt.get());
+                            break;
+                        }
                         // PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成する
                         if (m_pcrPIDReplace && ret.pcr != TIMESTAMP_INVALID_VALUE && !isCutTimestamp(ret.pcr)) {
                             writeReplacedPCR(mapToOutput(ret.pcr));

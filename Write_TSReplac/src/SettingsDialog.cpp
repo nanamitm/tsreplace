@@ -42,6 +42,7 @@ void fill(HWND dialog, const SettingsValues& values) {
         {IDC_THREADS, values.threads}, {IDC_QUEUE, values.queue}, {IDC_TIMEOUT, values.timeout}})
         SetDlgItemTextW(dialog, entry.first, entry.second.c_str());
     CheckDlgButton(dialog, IDC_STATE_FILE, values.stateFile ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_PASSTHROUGH, values.passthrough ? BST_CHECKED : BST_UNCHECKED);
     modeChanged(dialog);
 }
 SettingsValues collect(HWND dialog) {
@@ -49,6 +50,7 @@ SettingsValues collect(HWND dialog) {
     values.darkMode = selectedTheme(dialog);
     values.builtin = IsDlgButtonChecked(dialog, IDC_BUILTIN) == BST_CHECKED;
     values.stateFile = IsDlgButtonChecked(dialog, IDC_STATE_FILE) == BST_CHECKED;
+    values.passthrough = IsDlgButtonChecked(dialog, IDC_PASSTHROUGH) == BST_CHECKED;
     values.host = trim(text(dialog, IDC_HOST_PATH));
     values.encoder = trim(text(dialog, IDC_ENCODER_PATH));
     values.encoderOptions = arguments(text(dialog, IDC_ENCODER_OPTIONS));
