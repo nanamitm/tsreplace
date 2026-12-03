@@ -109,7 +109,7 @@ int wmain() {
             values.darkMode = mode; values.save();
             check(SettingsValues::load().darkMode == mode, "theme mode round trip");
         }
-        for (auto backendMode : {BuiltinBackend::Auto, BuiltinBackend::Cpu, BuiltinBackend::Nvenc}) {
+        for (auto backendMode : {BuiltinBackend::Auto, BuiltinBackend::Cpu, BuiltinBackend::Amf, BuiltinBackend::Nvenc}) {
             values.backend = backendMode; values.save();
             check(SettingsValues::load().backend == backendMode && Config().builtin.backend == backendMode, "built-in encoder round trip");
         }

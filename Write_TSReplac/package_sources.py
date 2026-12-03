@@ -1,4 +1,4 @@
-"""Package corresponding FFmpeg/OpenH264/nv-codec-headers sources and the plugin rebuild sources."""
+"""Package corresponding FFmpeg/OpenH264/nv-codec-headers/AMF header sources and the plugin rebuild sources."""
 import argparse
 import subprocess
 import zipfile
@@ -18,12 +18,14 @@ def main():
     parser.add_argument("--ffmpeg-source", type=Path)
     parser.add_argument("--openh264-source", type=Path)
     parser.add_argument("--ffnvcodec-source", type=Path)
+    parser.add_argument("--amf-source", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     ffmpeg = args.ffmpeg_source or newest_source(args.vcpkg_root / "buildtrees/ffmpeg/src")
     openh264 = args.openh264_source or newest_source(args.vcpkg_root / "buildtrees/openh264/src")
     ffnvcodec = args.ffnvcodec_source or newest_source(args.vcpkg_root / "buildtrees/ffnvcodec/src")
+    amf = args.amf_source or newest_source(args.vcpkg_root / "buildtrees/amd-amf/src")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tracked = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=repo).split(b"\0")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.vcpkg_root).decode().strip()
@@ -35,14 +37,14 @@ def main():
             path = repo / relative
             if path.is_file():
                 archive.write(path, "tsreplace/" + relative)
-        for path, name in ((ffmpeg, "ffmpeg"), (openh264, "openh264"), (ffnvcodec, "ffnvcodec")):
+        for path, name in ((ffmpeg, "ffmpeg"), (openh264, "openh264"), (ffnvcodec, "ffnvcodec"), (amf, "amd-amf")):
             if path.is_file():
                 archive.write(path, "third-party/" + path.name)
             else:
                 for source in path.rglob("*"):
                     if source.is_file() and ".git" not in source.parts:
                         archive.write(source, f"third-party/{name}/" + source.relative_to(path).as_posix())
-        for name in ("ffmpeg", "openh264", "ffnvcodec", "ffmpeg-bin2c"):
+        for name in ("ffmpeg", "openh264", "ffnvcodec", "amd-amf", "ffmpeg-bin2c"):
             port = args.vcpkg_root / "ports" / name
             for source in port.rglob("*"):
                 if source.is_file():
@@ -50,7 +52,7 @@ def main():
         archive.writestr("REBUILD.txt", f"""Corresponding sources for Write_TSReplac with static FFmpeg/OpenH264.
 The application/plugin sources are under tsreplace/. See Write_TSReplac/README.md.
 The plugin source code is MIT; FFmpeg is LGPL-2.1-or-later; OpenH264 is BSD-2-Clause.
-The nv-codec-headers used for NVENC are MIT; the NVIDIA driver itself is not included.
+The nv-codec-headers used for NVENC and the AMF headers are MIT; the GPU drivers are not included.
 Vendored darkmodelib is MPL-2.0 with MIT portions; its source, local changes and
 license notices are under tsreplace/Write_TSReplac/third_party/darkmodelib/.
 FFmpeg was built without GPL/nonfree/x264. Source license texts are included.
@@ -63,7 +65,7 @@ vcpkg base revision used for this build: {revision}
 The included overlay ports capture the actual FFmpeg/OpenH264 port files used.
 
 Rebuild the static dependencies using these overlays, for example:
-vcpkg install ffmpeg[core,avcodec,avformat,avfilter,swscale,openh264,nvcodec]:x64-windows-static --overlay-ports=<this directory>/vcpkg-overlays --x-install-root=<tsreplace checkout>/work/vcpkg-installed
+vcpkg install ffmpeg[core,avcodec,avformat,avfilter,swscale,openh264,nvcodec,amf]:x64-windows-static --overlay-ports=<this directory>/vcpkg-overlays --x-install-root=<tsreplace checkout>/work/vcpkg-installed
 Then run from tsreplace/:
   ./Write_TSReplac/build.ps1 -Architecture x64
 To rebuild only the standalone static CLI: ./build-cli.ps1 -Architecture x64

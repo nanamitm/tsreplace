@@ -360,7 +360,7 @@ msbuild tsreplace.sln /p:Configuration=Release /p:Platform=x64 /p:FFmpegStaticRo
 
 ソリューションからの出力先は従来どおり`_build/x64/Release/tsreplace.exe`です。DLLのコピー処理はありません。静的依存ライブラリは`/MT`（Debugは`/MTd`）でビルドしてください。FFmpegの音声リサンプル処理は使用しないため、静的構成の`--check-avversion`ではswresampleのバージョンを表示しません。
 
-静的版の配布時はFFmpeg（LGPL-2.1-or-later）とOpenH264（BSD-2-Clause）、nv-codec-headers（MIT）のライセンス、対応ソースと再リンク手順も提供してください。アプリケーションのMITライセンスは`app/LICENSE`にあります。対応ソースZIPは`Write_TSReplac/package_sources.py`で作成できます。
+静的版の配布時はFFmpeg（LGPL-2.1-or-later）とOpenH264（BSD-2-Clause）、nv-codec-headers（MIT）、AMFヘッダー（MIT）のライセンス、対応ソースと再リンク手順も提供してください。アプリケーションのMITライセンスは`app/LICENSE`にあります。対応ソースZIPは`Write_TSReplac/package_sources.py`で作成できます。
 
 ```powershell
 python scripts/test_static_cli.py --tsreplace <tsreplace.exe> --ffmpeg <検証用ffmpeg.exe>

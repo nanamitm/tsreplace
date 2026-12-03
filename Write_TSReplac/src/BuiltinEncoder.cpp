@@ -1,6 +1,7 @@
 #include "BuiltinEncoder.h"
 #include <algorithm>
 #include <climits>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -185,16 +186,20 @@ struct Pipeline {
         AVRational fps = av_guess_frame_rate(input, video, nullptr);
         if (fps.num <= 0 || fps.den <= 0) fps = {30000, 1001};
         // The input waits in the queue while the encoder is chosen, so a fallback here loses no video.
-        if (settings.backend != BuiltinBackend::Cpu) {
-            const int result = openEncoder(true, fps);
-            if (result < 0) {
-                if (settings.backend == BuiltinBackend::Nvenc) verify(result, "open NVENC (details in .core.log)");
+        if (settings.backend == BuiltinBackend::Auto) {
+            for (auto backend : {BuiltinBackend::Nvenc, BuiltinBackend::Amf}) {
+                const int result = openEncoder(backend, fps);
+                if (result >= 0) break;
                 char text[AV_ERROR_MAX_STRING_SIZE]{};
                 av_strerror(result, text, sizeof(text));
-                log(std::string("WARNING: NVENC is not available, using the CPU instead: ") + text + " (details in .core.log)");
+                log(std::string(backendName(backend)) + " is not available: " + text + " (details in .core.log)");
             }
+            if (!encoder) log("WARNING: no GPU encoder is available, using the CPU instead");
+        } else if (settings.backend != BuiltinBackend::Cpu) {
+            const auto operation = std::string("open ") + backendName(settings.backend) + " (details in .core.log)";
+            verify(openEncoder(settings.backend, fps), operation.c_str());
         }
-        if (!encoder) verify(openEncoder(false, fps), "open OpenH264");
+        if (!encoder) verify(openEncoder(BuiltinBackend::Cpu, fps), "open OpenH264");
         log(std::string("Encoder: ") + encoder->codec->name + ", " + std::to_string(width) + "x" + std::to_string(height) +
             ", " + std::to_string(settings.bitrateKbps) + " kbit/s");
         prepareFilters();
@@ -213,9 +218,45 @@ struct Pipeline {
         verify(avformat_write_header(output, nullptr), "write TS header");
         headerWritten = true;
     }
+    static const char* backendName(BuiltinBackend backend) { return backend == BuiltinBackend::Nvenc ? "NVENC" : "AMF"; }
     // Leaves encoder null on failure.
-    int openEncoder(bool nvenc, AVRational fps) {
-        const auto* codec = avcodec_find_encoder_by_name(nvenc ? "h264_nvenc" : "libopenh264");
+    int openEncoder(BuiltinBackend backend, AVRational fps) {
+        int result = openContext(backend, fps);
+        if (result < 0 || backend == BuiltinBackend::Cpu) return result;
+        // A GPU encoder can open and still reject every frame. Find out while a fallback is possible.
+        result = tryEncoder();
+        avcodec_free_context(&encoder); // It cannot be used again after the flush.
+        return result < 0 ? result : openContext(backend, fps);
+    }
+    // Encodes a few gray frames and checks that all of them come back, starting with a key frame.
+    int tryEncoder() {
+        constexpr int frameCount = 4;
+        std::unique_ptr<AVFrame, void (*)(AVFrame*)> gray(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
+        std::unique_ptr<AVPacket, void (*)(AVPacket*)> trial(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
+        if (!gray || !trial) throw std::bad_alloc();
+        gray->width = width; gray->height = height; gray->format = encoder->pix_fmt;
+        int result = av_frame_get_buffer(gray.get(), 0);
+        if (result < 0) return result;
+        for (int plane = 0; plane < 3; ++plane)
+            memset(gray->data[plane], 128, static_cast<size_t>(gray->linesize[plane]) * (plane ? (height + 1) / 2 : height));
+        int packets = 0;
+        for (int i = 0; i <= frameCount; ++i) {
+            gray->pts = av_rescale_q(i, av_inv_q(encoder->framerate), encoder->time_base);
+            result = avcodec_send_frame(encoder, i < frameCount ? gray.get() : nullptr);
+            if (result < 0) return result;
+            while ((result = avcodec_receive_packet(encoder, trial.get())) >= 0) {
+                const bool usable = trial->size > 0 && (packets > 0 || (trial->flags & AV_PKT_FLAG_KEY));
+                av_packet_unref(trial.get());
+                if (!usable) return AVERROR_EXTERNAL;
+                ++packets;
+            }
+            if (result != AVERROR(EAGAIN) && result != AVERROR_EOF) return result;
+        }
+        return packets == frameCount ? 0 : AVERROR_EXTERNAL;
+    }
+    int openContext(BuiltinBackend backend, AVRational fps) {
+        const auto* codec = avcodec_find_encoder_by_name(backend == BuiltinBackend::Nvenc ? "h264_nvenc" :
+            backend == BuiltinBackend::Amf ? "h264_amf" : "libopenh264");
         if (!codec) return AVERROR_ENCODER_NOT_FOUND;
         encoder = avcodec_alloc_context3(codec);
         if (!encoder) throw std::bad_alloc();
@@ -231,14 +272,27 @@ struct Pipeline {
         encoder->color_trc = frame->color_trc;
         encoder->colorspace = frame->colorspace;
         encoder->color_range = frame->color_range;
-        if (nvenc) {
+        if (backend != BuiltinBackend::Cpu) {
             encoder->rc_max_rate = encoder->bit_rate * 2;
             encoder->rc_buffer_size = static_cast<int>(std::min<int64_t>(encoder->bit_rate * 2, INT_MAX));
+        }
+        if (backend == BuiltinBackend::Nvenc) {
             verify(av_opt_set(encoder->priv_data, "preset", "p5", 0), "set NVENC preset");
             verify(av_opt_set(encoder->priv_data, "tune", "hq", 0), "set NVENC tuning");
             verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set NVENC profile");
             verify(av_opt_set(encoder->priv_data, "rc", "vbr", 0), "set NVENC rate control");
             verify(av_opt_set_int(encoder->priv_data, "spatial-aq", 1, 0), "set NVENC adaptive quantization");
+        } else if (backend == BuiltinBackend::Amf) {
+            // The driver picks its own value for everything that is not set, depending on the GPU generation.
+            verify(av_opt_set(encoder->priv_data, "usage", "transcoding", 0), "set AMF usage");
+            verify(av_opt_set(encoder->priv_data, "quality", "quality", 0), "set AMF quality");
+            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set AMF profile");
+            verify(av_opt_set(encoder->priv_data, "rc", "vbr_peak", 0), "set AMF rate control");
+            verify(av_opt_set_int(encoder->priv_data, "vbaq", 1, 0), "set AMF adaptive quantization");
+            verify(av_opt_set_int(encoder->priv_data, "frame_skipping", 0, 0), "disable AMF frame skipping");
+            verify(av_opt_set_int(encoder->priv_data, "filler_data", 0, 0), "disable AMF filler data");
+            // FFmpeg ignores AVCodecContext::max_b_frames for AMF.
+            verify(av_opt_set_int(encoder->priv_data, "bf", 0, 0), "disable AMF B-frames");
         } else {
             encoder->profile = AV_PROFILE_H264_MAIN;
             encoder->thread_count = threadCount();

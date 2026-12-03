@@ -3,7 +3,7 @@
 #include <functional>
 #include <string>
 
-enum class BuiltinBackend { Auto, Nvenc, Cpu }; // Auto uses the CPU when NVENC cannot be opened.
+enum class BuiltinBackend { Auto, Nvenc, Amf, Cpu }; // Auto tries NVENC, then AMF, then the CPU.
 struct BuiltinEncoderSettings {
     BuiltinBackend backend = BuiltinBackend::Cpu;
     int bitrateKbps = 4000;

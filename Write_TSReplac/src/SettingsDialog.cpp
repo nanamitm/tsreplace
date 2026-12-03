@@ -100,7 +100,7 @@ INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
             theme(dialog)->attach(dialog);
             for (const auto* name : {L"Windowsに合わせる", L"ライト", L"ダーク"})
                 SendDlgItemMessageW(dialog, IDC_THEME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
-            for (const auto* name : {L"自動（NVENC優先）", L"NVIDIA NVENC", L"CPU（OpenH264）"}) // Order of BuiltinBackend.
+            for (const auto* name : {L"自動（GPU優先）", L"NVIDIA NVENC", L"AMD AMF", L"CPU（OpenH264）"}) // Order of BuiltinBackend.
                 SendDlgItemMessageW(dialog, IDC_BACKEND, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             for (int id : {IDC_HOST_PATH, IDC_ENCODER_PATH, IDC_ENCODER_OPTIONS, IDC_TS_OPTIONS})
                 SendDlgItemMessageW(dialog, id, EM_SETLIMITTEXT, 32766, 0);

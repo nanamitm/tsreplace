@@ -61,7 +61,7 @@ def state(path):
 
 def wait(host, path, expected=0):
     result = subprocess.run([str(host), "--wait", str(path), "--timeout", "40"], timeout=45)
-    assert result.returncode == expected, (path, result.returncode, state(path))
+    assert expected is None or result.returncode == expected, (path, result.returncode, state(path))
 
 
 def record_child(runtime, source, output):
@@ -208,8 +208,8 @@ def other_codecs(ffmpeg, host, runtime, mpeg2):
         validate(ffmpeg, inputs[name], target)
 
 
-def nvenc(ffmpeg, host, runtime, sources):
-    """BuiltinEncoder=auto falls back to the CPU; NVENC itself is tested when the PC has it."""
+def gpu_encoders(ffmpeg, host, runtime, sources):
+    """BuiltinEncoder=auto falls back to the CPU; NVENC and AMF themselves are tested when the PC has them."""
     def record(name, source, expected=0, **settings):
         configure(runtime, **settings)
         target = runtime / f"backend-{name}.ts"
@@ -219,48 +219,64 @@ def nvenc(ffmpeg, host, runtime, sources):
         assert Path(str(target) + ".failed.txt").exists() == (expected != 0)
         return target, Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
 
-    fallback, cpu, gpu = "NVENC is not available, using the CPU instead", "Encoder: libopenh264", "Encoder: h264_nvenc"
+    fallback, cpu = "no GPU encoder is available, using the CPU instead", "Encoder: libopenh264"
+    backends = {"nvenc": "Encoder: h264_nvenc", "amf": "Encoder: h264_amf"}
     target, log = record("default", sources[0])
-    assert cpu in log and "NVENC" not in log, log
+    assert cpu in log and "NVENC" not in log and "AMF" not in log, log
+    # Asking for one GPU encoder either uses exactly that one or fails the recording.
+    available = []
+    for name, encoder in backends.items():
+        target = runtime / f"backend-{name}.ts"
+        configure(runtime, BuiltinEncoder=name)
+        target.unlink(missing_ok=True)
+        run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, sources[0], target], timeout=30)
+        wait(host, target, None)
+        log = Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
+        failed = Path(str(target) + ".failed.txt").exists()
+        assert cpu not in log and failed == (f"ERROR: open {name.upper()}" in log) != (encoder in log), log
+        if not failed: available.append(name)
     # The NVIDIA driver hides every GPU from processes with this variable. Without a driver it changes nothing.
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     try:
         for source in sources:
             target, log = record(f"fallback-{source.stem}", source, BuiltinEncoder="auto")
-            assert fallback in log and cpu in log, log
+            assert "NVENC is not available" in log, log
+            if "amf" in available: assert backends["amf"] in log and fallback not in log, log
+            else: assert "AMF is not available" in log and fallback in log and cpu in log, log
             validate(ffmpeg, source, target)
         target, log = record("nvenc-required", sources[0], 1, BuiltinEncoder="nvenc")
         assert "ERROR: open NVENC" in log and cpu not in log, log
-        print("PASS without NVENC: auto uses the CPU without losing video, nvenc fails the recording", flush=True)
+        print("PASS without NVENC: auto uses the next encoder without losing video, nvenc fails the recording", flush=True)
     finally:
         del os.environ["CUDA_VISIBLE_DEVICES"]
     target, log = record("auto", sources[0], BuiltinEncoder="auto")
-    if gpu not in log:
-        assert fallback in log, log
-        print("SKIP NVENC encoding: not available on this PC", flush=True)
-        return
+    assert (backends[available[0]] if available else cpu) in log, log
     validate(ffmpeg, sources[0], target)
-    # NVENC cannot encode pictures this small, which must also reach the fallback.
+    # GPU encoders cannot encode pictures this small, which must also reach the fallback.
     small = runtime / "small.ts"
     run([ffmpeg, "-v", "error", "-y", "-i", sources[0], "-map", "0:v", "-map", "0:a", "-c:a", "copy", "-vf", "scale=96:32",
          "-c:v", "mpeg2video", "-b:v", "5M", "-mpegts_service_id", "101", "-f", "mpegts", small])
     target, log = record("small", small, BuiltinEncoder="auto")
     assert fallback in log and cpu in log, log
     assert video_pts(ffmpeg, small) == video_pts(ffmpeg, target)
-    for source in (sources[1], runtime / "broadcast.ts", runtime / "resized-nvenc.ts"):
-        if source.stem == "resized-nvenc":
-            source.write_bytes(sources[0].read_bytes() + (runtime / "resized.ts").read_bytes())
-        target, log = record(f"nvenc-{source.stem}", source, BuiltinEncoder="nvenc", BuiltinBitrateKbps=4000, BuiltinGop=30)
-        assert gpu in log and fallback not in log, log
-        if source.stem == "resized-nvenc": assert "Input video changed" in log, log
-        else: validate(ffmpeg, source, target)
-        result = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(target), "-map", "0:v", "-vf", "showinfo", "-f", "null", "-"],
-                                capture_output=True, check=True).stderr.decode(errors="replace")
-        frames = [line for line in result.splitlines() if " pts_time:" in line]
-        assert len(frames) >= 240 and all(" i:P" in line for line in frames), "output is not progressive"
-        assert all(" type:I" in line for line in frames[::30]), "GOP length not applied"
-        assert len({line.split(" sar:")[1].split()[0] for line in frames}) == 1, "aspect ratio changed"
-    print("PASS NVENC: progressive output, all video PTS, GOP and size changes", flush=True)
+    resized = runtime / "resized-gpu.ts"
+    resized.write_bytes(sources[0].read_bytes() + (runtime / "resized.ts").read_bytes())
+    for name, encoder in backends.items():
+        if name not in available:
+            print(f"SKIP {name.upper()} encoding: not available on this PC", flush=True)
+            continue
+        for source in (sources[1], runtime / "broadcast.ts", resized):
+            target, log = record(f"{name}-{source.stem}", source, BuiltinEncoder=name, BuiltinBitrateKbps=4000, BuiltinGop=30)
+            assert encoder in log, log
+            if source == resized: assert "Input video changed" in log, log
+            else: validate(ffmpeg, source, target)
+            result = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(target), "-map", "0:v", "-vf", "showinfo", "-f", "null", "-"],
+                                    capture_output=True, check=True).stderr.decode(errors="replace")
+            frames = [line for line in result.splitlines() if " pts_time:" in line]
+            assert len(frames) >= 240 and all(" i:P" in line for line in frames), "output is not progressive"
+            assert all(" type:I" in line for line in frames[::30]), "GOP length not applied"
+            assert len({line.split(" sar:")[1].split()[0] for line in frames}) == 1, "aspect ratio changed"
+        print(f"PASS {name.upper()}: progressive output, all video PTS, GOP and size changes", flush=True)
 
 
 def real_time(ffmpeg, host, runtime):
@@ -346,7 +362,7 @@ def main():
     damaged_inputs(args.ffmpeg, host, runtime, sources)
     other_codecs(args.ffmpeg, host, runtime, sources[1])
     real_time(args.ffmpeg, host, runtime)
-    nvenc(args.ffmpeg, host, runtime, sources)
+    gpu_encoders(args.ffmpeg, host, runtime, sources)
     # State files are optional; normal encoding and file finalization must be identical.
     for value, suffix in ((None, "default-off"), (0, "explicit-off")):
         configure(runtime, WriteStateFile=value)

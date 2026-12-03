@@ -58,3 +58,4 @@ jobs:
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/ffmpeg/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/openh264/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/ffnvcodec/copyright
+            work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/amd-amf/copyright

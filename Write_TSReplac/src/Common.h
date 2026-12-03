@@ -60,10 +60,10 @@ inline std::wstring readEncoderOptions() {
     return value.empty() ? std::wstring(defaultEncoderOptions) : value;
 }
 // Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means the CPU.
-constexpr const wchar_t* backendNames[] = {L"auto", L"nvenc", L"cpu"};
+constexpr const wchar_t* backendNames[] = {L"auto", L"nvenc", L"amf", L"cpu"};
 inline BuiltinBackend readBackend() {
     const auto value = readSetting(L"BuiltinEncoder", L"");
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < static_cast<int>(BuiltinBackend::Cpu); ++i)
         if (_wcsicmp(value.c_str(), backendNames[i]) == 0) return static_cast<BuiltinBackend>(i);
     return BuiltinBackend::Cpu;
 }
