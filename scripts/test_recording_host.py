@@ -2,6 +2,7 @@
 import argparse
 import random
 import ctypes as C
+import os
 import shutil
 import subprocess
 import sys
@@ -86,7 +87,7 @@ def validate(ffmpeg, source, output):
         assert audio_packets(original, pid) == audio_packets(encoded, pid), f"changed audio {pid:#x}"
     run([ffmpeg, "-v", "error", "-xerror", "-i", output, "-map", "0:v", "-map", "0:a", "-f", "null", "-"], timeout=30)
     assert len(encoded) < len(original)
-    print(f"PASS {output.name}: 240 video PTS, byte-exact two audio PIDs, full decode; {len(original)} -> {len(encoded)}", flush=True)
+    print(f"PASS {output.name}: all video PTS, byte-exact two audio PIDs, full decode; {len(original)} -> {len(encoded)}", flush=True)
 
 
 def damage(data, probability, seed=2):
@@ -207,6 +208,35 @@ def other_codecs(ffmpeg, host, runtime, mpeg2):
         validate(ffmpeg, inputs[name], target)
 
 
+def real_time(ffmpeg, host, runtime):
+    """The built-in encoder must keep up with a 1440x1080 interlaced broadcast."""
+    source, target, seconds = runtime / "broadcast.ts", runtime / "broadcast-encoded.ts", 15
+    run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1440x1080:rate=30000/1001,noise=alls=12:allf=t",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-f", "lavfi", "-i",
+         "sine=frequency=880:sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a", "-map", "2:a",
+         "-c:v", "mpeg2video", "-b:v", "14M", "-maxrate", "20M", "-bufsize", "8M", "-g", "15", "-bf", "2",
+         "-flags", "+ildct+ilme", "-top", "1", "-c:a", "aac", "-mpegts_service_id", "101", "-f", "mpegts", source])
+    configure(runtime, BuiltinThreads=0, BuiltinBitrateKbps=4000)
+    target.unlink(missing_ok=True)
+    api = Api(runtime / "Write_TSReplac.dll")
+    control = api.create()
+    assert api.StartSave(control, str(target), 0, 0)
+    tick = time.perf_counter()
+    api.feed(control, source.read_bytes())
+    assert api.StopSave(control)
+    assert api.DeleteCtrl(control)
+    wait(host, target)
+    elapsed = time.perf_counter() - tick
+    validate(ffmpeg, source, target)
+    video = subprocess.run([str(ffmpeg), "-v", "error", "-i", str(target), "-map", "0:v", "-c", "copy", "-f", "h264", "-"],
+                           capture_output=True, check=True).stdout
+    slices = sum(unit[0] & 31 in (1, 5) for unit in video.split(bytes([0, 0, 1]))[1:] if unit)
+    frames = len(video_pts(ffmpeg, target))
+    assert slices == frames * min(os.cpu_count(), 4), (slices, frames)
+    assert elapsed < seconds, f"slower than real time: {elapsed:.1f}s for {seconds}s"
+    print(f"PASS 1440x1080 interlaced: {frames} frames, {slices // frames} slices, {seconds / elapsed:.1f}x real time", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin", type=Path, required=True)
@@ -260,6 +290,7 @@ def main():
     print(f"PASS parallel/restart/DeleteCtrl: first stop_ms={stop_ms:.1f}", flush=True)
     damaged_inputs(args.ffmpeg, host, runtime, sources)
     other_codecs(args.ffmpeg, host, runtime, sources[1])
+    real_time(args.ffmpeg, host, runtime)
     # State files are optional; normal encoding and file finalization must be identical.
     for value, suffix in ((None, "default-off"), (0, "explicit-off")):
         configure(runtime, WriteStateFile=value)

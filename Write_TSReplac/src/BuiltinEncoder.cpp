@@ -197,6 +197,9 @@ struct Pipeline {
         encoder->max_b_frames = 0;
         encoder->profile = AV_PROFILE_H264_MAIN;
         encoder->thread_count = threadCount();
+        // OpenH264 only runs in parallel across slices, on at most four threads. A single slice
+        // uses one core, which is too slow to encode 1440x1080 broadcasts in real time.
+        encoder->slices = std::min({threadCount(), 4, std::max(1, height / 16)});
         encoder->color_primaries = frame->color_primaries;
         encoder->color_trc = frame->color_trc;
         encoder->colorspace = frame->colorspace;
