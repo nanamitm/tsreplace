@@ -25,6 +25,7 @@ struct Pipeline {
     const std::function<int(uint8_t*, int)>& read;
     const std::function<int(const uint8_t*, int)>& write;
     const std::function<bool()>& aborted;
+    const std::function<void(const std::string&)>& log;
     AVFormatContext* input = nullptr;
     AVFormatContext* output = nullptr;
     AVIOContext* inputIO = nullptr;
@@ -41,7 +42,10 @@ struct Pipeline {
     AVStream* video = nullptr;
     int videoIndex = -1;
     int width = 0, height = 0;
-    int64_t lastPTS = AV_NOPTS_VALUE;
+    int inputWidth = 0, inputHeight = 0, inputFormat = -1;
+    AVRational inputAspect{1, 1};
+    int64_t lastPTS = AV_NOPTS_VALUE, skippedPTS = AV_NOPTS_VALUE;
+    uint64_t damagedCount = 0, skippedCount = 0;
     bool headerWritten = false;
     ~Pipeline() {
         av_packet_free(&packet); av_packet_free(&encoded);
@@ -120,6 +124,61 @@ struct Pipeline {
     int threadCount() const {
         return settings.threads ? settings.threads : static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
     }
+    static AVRational pixelAspect(const AVFrame* f) {
+        return f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.den > 0 ? f->sample_aspect_ratio : AVRational{1, 1};
+    }
+    // The encoder keeps the size of the first frame. Later sizes are scaled and padded into it.
+    std::string fitFilter() const {
+        const auto sar = pixelAspect(frame);
+        const auto target = encoder->sample_aspect_ratio;
+        if (frame->width == width && frame->height == height && av_cmp_q(sar, target) == 0) return "null";
+        const double inputRatio = static_cast<double>(frame->width) * sar.num / sar.den / frame->height;
+        const double outputRatio = static_cast<double>(width) * target.num / target.den / height;
+        int w = width, h = height;
+        if (inputRatio < outputRatio * 0.99) w = std::clamp(static_cast<int>(width * inputRatio / outputRatio / 2 + 0.5) * 2, 2, width);
+        else if (inputRatio > outputRatio * 1.01) h = std::clamp(static_cast<int>(height * outputRatio / inputRatio / 2 + 0.5) * 2, 2, height);
+        return "scale=" + std::to_string(w) + ":" + std::to_string(h) +
+            ",pad=" + std::to_string(width) + ":" + std::to_string(height) + ":(ow-iw)/2:(oh-ih)/2";
+    }
+    void prepareFilters() {
+        avfilter_graph_free(&graph);
+        source = sink = nullptr;
+        inputWidth = frame->width; inputHeight = frame->height; inputFormat = frame->format; inputAspect = pixelAspect(frame);
+        graph = avfilter_graph_alloc();
+        if (!graph) throw std::bad_alloc();
+        graph->nb_threads = threadCount();
+        std::string params = "video_size=" + std::to_string(inputWidth) + "x" + std::to_string(inputHeight) +
+            ":pix_fmt=" + std::to_string(frame->format) + ":time_base=" + std::to_string(video->time_base.num) + "/" + std::to_string(video->time_base.den) +
+            ":pixel_aspect=" + std::to_string(inputAspect.num) + "/" + std::to_string(inputAspect.den);
+        verify(avfilter_graph_create_filter(&source, avfilter_get_by_name("buffer"), "input", params.c_str(), nullptr, graph), "create filter source");
+        auto* sourceParams = av_buffersrc_parameters_alloc();
+        if (!sourceParams) throw std::bad_alloc();
+        sourceParams->color_space = frame->colorspace;
+        sourceParams->color_range = frame->color_range;
+        int parameterResult = av_buffersrc_parameters_set(source, sourceParams);
+        av_free(sourceParams);
+        verify(parameterResult, "set filter color properties");
+        verify(avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "output", nullptr, nullptr, graph), "create filter sink");
+        // Deinterlace before scaling so that fields are never mixed.
+        const auto chain = "yadif=mode=send_frame:parity=auto:deint=interlaced," + fitFilter() + ",format=pix_fmts=yuv420p";
+        AVFilterInOut* chainOutputs = avfilter_inout_alloc();
+        AVFilterInOut* chainInputs = avfilter_inout_alloc();
+        int parseResult = AVERROR(ENOMEM);
+        if (chainOutputs && chainInputs) {
+            chainOutputs->name = av_strdup("in"); chainOutputs->filter_ctx = source;
+            chainInputs->name = av_strdup("out"); chainInputs->filter_ctx = sink;
+            if (chainOutputs->name && chainInputs->name)
+                parseResult = avfilter_graph_parse_ptr(graph, chain.c_str(), &chainInputs, &chainOutputs, nullptr);
+        }
+        avfilter_inout_free(&chainInputs);
+        avfilter_inout_free(&chainOutputs);
+        verify(parseResult, "create video filters");
+        verify(avfilter_graph_config(graph, nullptr), "configure filters");
+    }
+    void finishFilters() {
+        verify(av_buffersrc_add_frame_flags(source, nullptr, 0), "flush deinterlacer");
+        receiveFiltered();
+    }
     void prepareOutput() {
         width = frame->width; height = frame->height;
         AVRational fps = av_guess_frame_rate(input, video, nullptr);
@@ -130,7 +189,7 @@ struct Pipeline {
         if (!encoder) throw std::bad_alloc();
         encoder->width = width; encoder->height = height;
         encoder->pix_fmt = AV_PIX_FMT_YUV420P;
-        encoder->sample_aspect_ratio = frame->sample_aspect_ratio.num ? frame->sample_aspect_ratio : AVRational{1, 1};
+        encoder->sample_aspect_ratio = pixelAspect(frame);
         encoder->time_base = {1, 90000};
         encoder->framerate = fps;
         encoder->bit_rate = static_cast<int64_t>(settings.bitrateKbps) * 1000;
@@ -145,29 +204,7 @@ struct Pipeline {
         verify(av_opt_set(encoder->priv_data, "rc_mode", "bitrate", 0), "set bitrate control");
         verify(av_opt_set_int(encoder->priv_data, "allow_skip_frames", 0, 0), "disable frame skipping");
         verify(avcodec_open2(encoder, codec, nullptr), "open built-in H.264 encoder");
-        graph = avfilter_graph_alloc();
-        if (!graph) throw std::bad_alloc();
-        graph->nb_threads = threadCount();
-        std::string params = "video_size=" + std::to_string(width) + "x" + std::to_string(height) +
-            ":pix_fmt=" + std::to_string(frame->format) + ":time_base=" + std::to_string(video->time_base.num) + "/" + std::to_string(video->time_base.den) +
-            ":pixel_aspect=" + std::to_string(encoder->sample_aspect_ratio.num) + "/" + std::to_string(encoder->sample_aspect_ratio.den);
-        verify(avfilter_graph_create_filter(&source, avfilter_get_by_name("buffer"), "input", params.c_str(), nullptr, graph), "create filter source");
-        auto* sourceParams = av_buffersrc_parameters_alloc();
-        if (!sourceParams) throw std::bad_alloc();
-        sourceParams->color_space = frame->colorspace;
-        sourceParams->color_range = frame->color_range;
-        int parameterResult = av_buffersrc_parameters_set(source, sourceParams);
-        av_free(sourceParams);
-        verify(parameterResult, "set filter color properties");
-        verify(avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "output", nullptr, nullptr, graph), "create filter sink");
-        AVFilterContext* deinterlace = nullptr;
-        AVFilterContext* format = nullptr;
-        verify(avfilter_graph_create_filter(&deinterlace, avfilter_get_by_name("yadif"), "deinterlace", "mode=send_frame:parity=auto:deint=interlaced", nullptr, graph), "create deinterlacer");
-        verify(avfilter_graph_create_filter(&format, avfilter_get_by_name("format"), "format", "pix_fmts=yuv420p", nullptr, graph), "create format filter");
-        verify(avfilter_link(source, 0, deinterlace, 0), "link deinterlacer");
-        verify(avfilter_link(deinterlace, 0, format, 0), "link format");
-        verify(avfilter_link(format, 0, sink, 0), "link sink");
-        verify(avfilter_graph_config(graph, nullptr), "configure filters");
+        prepareFilters();
         verify(avformat_alloc_output_context2(&output, nullptr, "mpegts", nullptr), "allocate output TS");
         auto* buffer = static_cast<uint8_t*>(av_malloc(65536));
         if (!buffer) throw std::bad_alloc();
@@ -207,52 +244,104 @@ struct Pipeline {
             receiveEncoded();
         }
     }
+    // Reception errors are normal in broadcasts. Keep the log bounded and the recording alive.
+    void damaged(const char* operation, int error) {
+        if (++damagedCount > 20) return;
+        char text[AV_ERROR_MAX_STRING_SIZE]{};
+        av_strerror(error, text, sizeof(text));
+        log(std::string("WARNING: ") + operation + ": " + text + (damagedCount == 20 ? " (further messages suppressed)" : ""));
+    }
+    // Encoder and muxer need increasing timestamps, and the tsreplace core withholds video
+    // until the source clock passes its previous maximum. Drop frames that go back in time.
+    bool acceptTimestamp() {
+        const auto previousSkipped = skippedPTS;
+        skippedPTS = AV_NOPTS_VALUE;
+        if (frame->pts == AV_NOPTS_VALUE) return skip("missing");
+        if (lastPTS == AV_NOPTS_VALUE) return true;
+        const auto second = std::max<int64_t>(1, av_rescale_q(1, {1, 1}, video->time_base));
+        if (frame->pts <= lastPTS) return skip("not increasing");
+        // A single damaged timestamp must not hide everything up to that time.
+        // Accept a large forward jump only once the following frame confirms it.
+        if (frame->pts - lastPTS > second &&
+            (previousSkipped == AV_NOPTS_VALUE || frame->pts <= previousSkipped || frame->pts - previousSkipped > 10 * second)) {
+            skippedPTS = frame->pts;
+            return skip("jumping forward");
+        }
+        return true;
+    }
+    bool skip(const char* reason) {
+        if (++skippedCount <= 20)
+            log(std::string("WARNING: video frame dropped, timestamp ") + reason + ": pts=" +
+                (frame->pts == AV_NOPTS_VALUE ? std::string("none") : std::to_string(frame->pts)) +
+                " last=" + std::to_string(lastPTS) + (skippedCount == 20 ? " (further messages suppressed)" : ""));
+        return false;
+    }
     void receiveDecoded() {
         for (;;) {
             if (aborted()) throw std::runtime_error("built-in encoder cancelled");
             int result = avcodec_receive_frame(decoder, frame);
             if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return;
+            if (result == AVERROR_INVALIDDATA) { damaged("receive decoded frame", result); continue; }
             verify(result, "receive decoded frame");
-            if (!encoder) prepareOutput();
-            if (frame->width != width || frame->height != height) throw std::runtime_error("video resolution changed during recording");
             frame->pts = frame->best_effort_timestamp;
-            if (frame->pts == AV_NOPTS_VALUE) throw std::runtime_error("input video has no presentation timestamp");
-            if (lastPTS != AV_NOPTS_VALUE && frame->pts <= lastPTS) throw std::runtime_error("input video timestamps are discontinuous");
+            if (!acceptTimestamp()) { av_frame_unref(frame); continue; }
             lastPTS = frame->pts;
+            if (!encoder) prepareOutput();
+            else if (frame->width != inputWidth || frame->height != inputHeight || frame->format != inputFormat ||
+                av_cmp_q(pixelAspect(frame), inputAspect) != 0) {
+                log("Input video changed: " + std::to_string(inputWidth) + "x" + std::to_string(inputHeight) + " -> " +
+                    std::to_string(frame->width) + "x" + std::to_string(frame->height) + "; output stays " +
+                    std::to_string(width) + "x" + std::to_string(height));
+                finishFilters();
+                prepareFilters();
+            }
             verify(av_buffersrc_add_frame_flags(source, frame, AV_BUFFERSRC_FLAG_KEEP_REF), "feed deinterlacer");
             av_frame_unref(frame);
             receiveFiltered();
         }
     }
-    void run() {
+    bool run() {
         init();
         int result;
-        while ((result = av_read_frame(input, packet)) >= 0) {
+        while ((result = av_read_frame(input, packet)) >= 0 || result == AVERROR_INVALIDDATA) {
+            if (result < 0) {
+                if (aborted()) throw std::runtime_error("built-in encoder cancelled");
+                damaged("read input video", result);
+                continue;
+            }
             if (packet->stream_index == videoIndex) {
-                verify(avcodec_send_packet(decoder, packet), "send decoder packet");
+                result = avcodec_send_packet(decoder, packet);
+                if (result == AVERROR_INVALIDDATA) damaged("send decoder packet", result);
+                else verify(result, "send decoder packet");
                 receiveDecoded();
             }
             av_packet_unref(packet);
         }
         if (result != AVERROR_EOF) verify(result, "read input video");
-        verify(avcodec_send_packet(decoder, nullptr), "flush decoder");
+        result = avcodec_send_packet(decoder, nullptr);
+        if (result == AVERROR_INVALIDDATA) damaged("flush decoder", result);
+        else verify(result, "flush decoder");
         receiveDecoded();
         if (!headerWritten) throw std::runtime_error("input ended without a complete video frame");
-        verify(av_buffersrc_add_frame_flags(source, nullptr, 0), "flush deinterlacer");
-        receiveFiltered();
+        finishFilters();
         verify(avcodec_send_frame(encoder, nullptr), "flush encoder");
         receiveEncoded();
         verify(av_write_trailer(output), "finish replacement TS");
         avio_flush(outputIO);
         verify(outputIO->error, "flush replacement pipe");
+        if (damagedCount || skippedCount)
+            log("Damaged input summary: errors=" + std::to_string(damagedCount) + " dropped_frames=" + std::to_string(skippedCount));
+        // More than five seconds without usable timestamps is a lost section, not a glitch.
+        return skippedCount <= 5 * av_q2d(encoder->framerate);
     }
 };
 } // namespace
 
-void runBuiltinEncoder(const BuiltinEncoderSettings& settings,
+bool runBuiltinEncoder(const BuiltinEncoderSettings& settings,
     const std::function<int(uint8_t*, int)>& read,
     const std::function<int(const uint8_t*, int)>& write,
-    const std::function<bool()>& aborted) {
-    Pipeline pipeline{settings, read, write, aborted};
-    pipeline.run();
+    const std::function<bool()>& aborted,
+    const std::function<void(const std::string&)>& log) {
+    Pipeline pipeline{settings, read, write, aborted, log};
+    return pipeline.run();
 }

@@ -1,5 +1,6 @@
 """Real recording tests: self-contained Host, DLL unload, overlapping finalization and failure."""
 import argparse
+import random
 import ctypes as C
 import shutil
 import subprocess
@@ -88,6 +89,52 @@ def validate(ffmpeg, source, output):
     print(f"PASS {output.name}: 240 video PTS, byte-exact two audio PIDs, full decode; {len(original)} -> {len(encoded)}", flush=True)
 
 
+def damage(data, probability, seed=2):
+    """Corrupt payload bytes, as uncorrectable reception errors do, keeping TS headers."""
+    rng, result = random.Random(seed), bytearray(data)
+    for start in range(0, len(data), 188):
+        if rng.random() < probability:
+            for _ in range(20): result[start + rng.randrange(8, 188)] = rng.randrange(256)
+    return bytes(result)
+
+
+def damaged_inputs(ffmpeg, host, runtime, sources):
+    """Broken input must not end the recording: later audio and video are still saved."""
+    configure(runtime)
+    api = Api(runtime / "Write_TSReplac.dll")
+    resized = runtime / "resized.ts"
+    # Same service and PIDs, continuing after the first eight seconds in another size and aspect.
+    run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30000/1001",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-f", "lavfi", "-i",
+         "sine=frequency=880:sample_rate=48000", "-t", "8", "-map", "0:v", "-map", "1:a", "-map", "2:a",
+         "-c:v", "mpeg2video", "-b:v", "5M", "-g", "15", "-c:a", "aac", "-b:a", "128k",
+         "-mpegts_service_id", "101", "-output_ts_offset", "8.008", "-f", "mpegts", resized])
+    original = sources[1].read_bytes()
+    # Name, input, expected completion, minimum number of output video frames.
+    cases = (("corrupt", damage(original, 0.005), 0, 225),
+             ("heavily-corrupt", damage(original, 0.05), None, 120),
+             ("timestamps-restart", original + original, 1, 235),
+             ("resolution-change", original + resized.read_bytes(), 0, 475))
+    for name, data, expected, frames in cases:
+        target = runtime / f"damaged-{name}.ts"
+        target.unlink(missing_ok=True)
+        control = api.create()
+        assert api.StartSave(control, str(target), 0, 0)
+        api.feed(control, data)
+        assert api.StopSave(control) and api.DeleteCtrl(control)
+        code = subprocess.run([str(host), "--wait", str(target), "--timeout", "40"], timeout=45).returncode
+        assert code == expected or (expected is None and code in (0, 1)), (name, code)
+        assert Path(str(target) + ".failed.txt").exists() == (code == 1)
+        log = Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
+        assert "status=FAILED" not in log, log
+        output = target.read_bytes()
+        for pid in (0x101, 0x102):
+            assert audio_packets(data, pid) == audio_packets(output, pid), f"{name}: lost audio {pid:#x}"
+        pts = video_pts(ffmpeg, target)
+        assert len(pts) >= frames and len(set(pts)) == len(pts), (name, len(pts))
+        print(f"PASS damaged input {name}: wait={code}, {len(pts)} video frames, all audio kept", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin", type=Path, required=True)
@@ -139,6 +186,7 @@ def main():
         wait(host, path)
         validate(args.ffmpeg, source, path)
     print(f"PASS parallel/restart/DeleteCtrl: first stop_ms={stop_ms:.1f}", flush=True)
+    damaged_inputs(args.ffmpeg, host, runtime, sources)
     # State files are optional; normal encoding and file finalization must be identical.
     for value, suffix in ((None, "default-off"), (0, "explicit-off")):
         configure(runtime, WriteStateFile=value)

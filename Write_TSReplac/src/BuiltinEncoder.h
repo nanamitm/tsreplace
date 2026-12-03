@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <string>
 
 struct BuiltinEncoderSettings {
     int bitrateKbps = 4000;
@@ -11,7 +12,10 @@ struct BuiltinEncoderSettings {
 
 // Read: positive bytes, zero for EOF, negative for cancellation.
 // Write: return the number of bytes, or a negative error.
-void runBuiltinEncoder(const BuiltinEncoderSettings& settings,
+// Log: damaged input that was skipped without ending the recording.
+// Returns false when a substantial part of the video had to be dropped.
+bool runBuiltinEncoder(const BuiltinEncoderSettings& settings,
     const std::function<int(uint8_t*, int)>& read,
     const std::function<int(const uint8_t*, int)>& write,
-    const std::function<bool()>& aborted);
+    const std::function<bool()>& aborted,
+    const std::function<void(const std::string&)>& log);

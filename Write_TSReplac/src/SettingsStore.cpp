@@ -37,6 +37,11 @@ std::wstring decodeIni(const std::vector<BYTE>& bytes) {
     if (!MultiByteToWideChar(encoding, 0, input, length, text.data(), count)) ioError("decode INI");
     return text;
 }
+// Reading an INI value strips one pair of surrounding quotes. Add a sacrificial pair when needed.
+std::wstring protectQuotes(const std::wstring& value) {
+    const bool quoted = value.size() >= 2 && value.front() == value.back() && (value.front() == L'"' || value.front() == L'\'');
+    return quoted ? L"\"" + value + L"\"" : value;
+}
 void writeSettings(const std::vector<std::pair<const wchar_t*, std::wstring>>& values) {
     const auto target = iniPath();
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, target.c_str());
@@ -66,7 +71,7 @@ void writeSettings(const std::vector<std::pair<const wchar_t*, std::wstring>>& v
         if (!writeAll(file.value, reinterpret_cast<const BYTE*>(text.data()), text.size() * sizeof(wchar_t))) ioError("write temporary INI");
     }
     for (const auto& entry : values)
-        if (!WritePrivateProfileStringW(L"SET", entry.first, entry.second.c_str(), temporary.c_str())) ioError("write setting");
+        if (!WritePrivateProfileStringW(L"SET", entry.first, protectQuotes(entry.second).c_str(), temporary.c_str())) ioError("write setting");
     // The profile API returns zero when flushing its cache, including on success.
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary.c_str());
     {
@@ -86,7 +91,7 @@ SettingsValues SettingsValues::load() {
     v.host = readSetting(L"HostPath", v.host.c_str());
     v.encoder = readSetting(L"EncoderPath", L"");
     v.builtin = v.encoder.empty();
-    v.encoderOptions = readSetting(L"EncoderOptions", v.encoderOptions.c_str());
+    v.encoderOptions = readEncoderOptions();
     v.tsOptions = readSetting(L"TsreplaceOptions", L"");
     v.bitrate = readSetting(L"BuiltinBitrateKbps", v.bitrate.c_str());
     v.gop = readSetting(L"BuiltinGop", v.gop.c_str());
@@ -106,13 +111,16 @@ void SettingsValues::validate() const {
             throw InvalidSetting{control, std::wstring(name) + L"が見つかりません。パスを確認してください。"};
     };
     executable(host, IDC_HOST_PATH, L"ホストEXE");
-    if (!builtin) executable(encoder, IDC_ENCODER_PATH, L"外部エンコーダEXE");
+    if (!builtin) {
+        executable(encoder, IDC_ENCODER_PATH, L"外部エンコーダEXE");
+        if (encoderOptions.empty()) throw InvalidSetting{IDC_ENCODER_OPTIONS, L"外部エンコーダの引数を指定してください。"};
+    }
     if (builtin) {
         checkedNumber(bitrate, 100, 50000, IDC_BITRATE, L"映像ビットレート");
         checkedNumber(gop, 1, 600, IDC_GOP, L"GOP長");
         checkedNumber(threads, 0, 16, IDC_THREADS, L"スレッド数");
     }
-    checkedNumber(queue, 1, 1024, IDC_QUEUE, L"入力キュー容量");
+    checkedNumber(queue, minQueueMiB, maxQueueMiB, IDC_QUEUE, L"入力キュー容量");
     checkedNumber(timeout, 1, 600, IDC_TIMEOUT, L"終了待ち時間");
     if (tsOptions.find_first_of(L"\r\n") != std::wstring::npos || encoderOptions.find_first_of(L"\r\n") != std::wstring::npos)
         throw InvalidSetting{IDC_TS_OPTIONS, L"引数に改行を含めることはできません。"};

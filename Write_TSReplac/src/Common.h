@@ -22,6 +22,8 @@ namespace fs = std::filesystem;
 inline HMODULE moduleHandle;
 inline fs::path configOverride;
 constexpr wchar_t defaultEncoderOptions[] = L"-i - --input-format mpegts --tff --vpp-deinterlace normal -c h264 --icq 23 --gop-len 90 --output-format mpegts -o -";
+// The encoder analyses up to 2 MiB before tsreplace can start draining its queue.
+constexpr unsigned minQueueMiB = 16, maxQueueMiB = 1024;
 struct Handle {
     HANDLE value = nullptr;
     Handle() = default;
@@ -48,6 +50,11 @@ inline std::wstring readSetting(const wchar_t* key, const wchar_t* fallback) {
     DWORD n = GetPrivateProfileStringW(L"SET", key, fallback, value.data(), static_cast<DWORD>(value.size()), iniPath().c_str());
     if (n >= value.size() - 1) throw std::runtime_error("INI value too long");
     return std::wstring(value.data(), n);
+}
+// The sample INI contains an empty EncoderOptions key; treat it like a missing one.
+inline std::wstring readEncoderOptions() {
+    auto value = readSetting(L"EncoderOptions", L"");
+    return value.empty() ? std::wstring(defaultEncoderOptions) : value;
 }
 inline fs::path resolve(const std::wstring& value) {
     fs::path path(value);
@@ -105,8 +112,8 @@ struct Config {
         useBuiltin = encoderPath.empty();
         if (!useBuiltin) encoder = resolve(encoderPath);
         options = readSetting(L"TsreplaceOptions", L"");
-        encoderOptions = readSetting(L"EncoderOptions", defaultEncoderOptions);
-        capacity = static_cast<size_t>(std::clamp(GetPrivateProfileIntW(L"SET", L"QueueMiB", 64, iniPath().c_str()), 1u, 1024u)) * 1024 * 1024;
+        encoderOptions = readEncoderOptions();
+        capacity = static_cast<size_t>(std::clamp(GetPrivateProfileIntW(L"SET", L"QueueMiB", 64, iniPath().c_str()), minQueueMiB, maxQueueMiB)) * 1024 * 1024;
         timeout = std::clamp(GetPrivateProfileIntW(L"SET", L"StopTimeoutSec", 60, iniPath().c_str()), 1u, 600u) * 1000;
         builtin.bitrateKbps = static_cast<int>(std::clamp(GetPrivateProfileIntW(L"SET", L"BuiltinBitrateKbps", 4000, iniPath().c_str()), 100u, 50000u));
         builtin.gop = static_cast<int>(std::clamp(GetPrivateProfileIntW(L"SET", L"BuiltinGop", 60, iniPath().c_str()), 1u, 600u));

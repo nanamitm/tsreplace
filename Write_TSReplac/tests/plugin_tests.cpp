@@ -157,6 +157,27 @@ int wmain(int argc, wchar_t** argv) {
             check(waitForHost(host, output) == 1, "empty TS fails asynchronously");
             check(fs::exists(output.native() + L".failed.txt"), "Host failure marker");
         }
+        // Programs that keep the state file open must not stop the Host from finishing a recording.
+        setting(ini, L"HostPath", L"TSReplacHost.exe");
+        for (DWORD share : {FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_SHARE_READ}) {
+            const auto held = root / (L"state-held-" + std::to_wstring(share) + L".ts");
+            Api api(dll); ControlGuard guard{api};
+            check(api.create(&guard.first) && api.start(guard.first, held.c_str(), FALSE, 0), "start with observed state");
+            HANDLE reader = CreateFileW((held.native() + L".state.txt").c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+            check(reader != INVALID_HANDLE_VALUE, "hold state file open");
+            const bool stopped = api.stop(guard.first) != FALSE;
+            std::string log;
+            for (const auto deadline = GetTickCount64() + 8000; GetTickCount64() < deadline; Sleep(10)) {
+                const auto bytes = load(held.native() + L".tsreplace.log");
+                log.assign(bytes.begin(), bytes.end());
+                if (log.find("StopTiming end:") != std::string::npos) break;
+            }
+            CloseHandle(reader);
+            check(stopped && log.find("StopTiming end:") != std::string::npos, "Host finalizes while the state file is open");
+            check(waitForHost(host, held) == 1, "final state published after contention");
+            const auto bytes = load(held.native() + L".state.txt");
+            check(std::string(bytes.begin(), bytes.end()).rfind("FAILED\n", 0) == 0, "final state contents");
+        }
         // Legacy INIs without the key and an explicit zero both disable state output.
         for (int mode = 0; mode < 2; ++mode) {
             setting(ini, L"HostPath", L"TSReplacHost.exe");

@@ -9,19 +9,36 @@ using namespace tsr;
 namespace {
 // Fixed for this recording before worker/watchdog use; never reloaded during finalization.
 bool writeStateFile = false;
-void state(const std::wstring& path, const char* status) {
-    if (!writeStateFile) return;
+// Another process reading the state file makes the atomic replacement fail, even when it
+// shares delete access. Retry, then fall back to rewriting the file in place.
+bool state(const std::wstring& path, const char* status, DWORD timeout) {
+    if (!writeStateFile) return true;
     const auto target = path + L".state.txt";
     const auto temporary = target + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    {
-        std::ofstream file(fs::path(temporary), std::ios::binary | std::ios::trunc);
-        file << status << "\n" << GetCurrentProcessId() << "\n";
-        file.close();
-        if (!file) throw std::runtime_error("write recording state");
-    }
-    for (int attempt = 0; ; ++attempt) {
-        if (MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) break;
-        if (GetLastError() != ERROR_SHARING_VIOLATION || attempt >= 100) throw std::runtime_error("publish recording state");
+    const auto contents = std::string(status) + "\n" + std::to_string(GetCurrentProcessId()) + "\n";
+    const auto bytes = reinterpret_cast<const BYTE*>(contents.data());
+    const auto started = GetTickCount64();
+    for (;;) {
+        bool written = false;
+        {
+            Handle file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+            written = file && writeAll(file.value, bytes, contents.size());
+        }
+        if (written && MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+        const auto elapsed = GetTickCount64() - started;
+        if (elapsed >= 200) {
+            // One write, then truncation: a concurrent reader always sees a complete status and PID first.
+            Handle file(CreateFileW(target.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, 0, nullptr));
+            if (file && writeAll(file.value, bytes, contents.size()) && SetEndOfFile(file.value)) {
+                DeleteFileW(temporary.c_str());
+                return true;
+            }
+        }
+        if (elapsed >= timeout) {
+            DeleteFileW(temporary.c_str());
+            return false;
+        }
         Sleep(10);
     }
 }
@@ -30,7 +47,7 @@ void failure(const std::wstring& path) noexcept {
         std::ofstream file(fs::path(path + L".failed.txt"), std::ios::binary | std::ios::trunc);
         file << "Recording did not finish successfully. See .tsreplace.log and .core.log.\r\n";
         file.close();
-        state(path, "FAILED");
+        state(path, "FAILED", 2000);
     } catch (...) {}
 }
 bool reply(HANDLE pipe, bool ok, const void* payload = nullptr, DWORD size = 0) {
@@ -40,7 +57,7 @@ bool reply(HANDLE pipe, bool ok, const void* payload = nullptr, DWORD size = 0) 
 }
 int waitForRecording(const wchar_t* filename, DWORD timeout) {
     const auto deadline = GetTickCount64() + timeout;
-    while (GetTickCount64() < deadline) {
+    auto read = [filename](std::string& status, DWORD& pid) {
         Handle file(CreateFileW((std::wstring(filename) + L".state.txt").c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
         char buffer[128]{};
@@ -48,14 +65,18 @@ int waitForRecording(const wchar_t* filename, DWORD timeout) {
         if (file) ReadFile(file.value, buffer, sizeof(buffer) - 1, &bytes, nullptr);
         file.reset();
         std::istringstream contents(std::string(buffer, bytes));
+        return static_cast<bool>(contents >> status >> pid);
+    };
+    while (GetTickCount64() < deadline) {
         std::string status;
         DWORD pid = 0;
-        if (contents >> status >> pid) {
+        if (read(status, pid)) {
             if (status == "COMPLETED") return 0;
             if (status == "FAILED") return 1;
             Handle host(OpenProcess(SYNCHRONIZE, FALSE, pid));
-            if (host && WaitForSingleObject(host.value, 0) == WAIT_OBJECT_0) return 1;
-            if (!host && GetLastError() == ERROR_INVALID_PARAMETER) return 1;
+            const bool gone = host ? WaitForSingleObject(host.value, 0) == WAIT_OBJECT_0 : GetLastError() == ERROR_INVALID_PARAMETER;
+            // The Host may have published its final state and exited after the read above.
+            if (gone) return read(status, pid) && status == "COMPLETED" ? 0 : 1;
         }
         Sleep(50);
     }
@@ -73,7 +94,8 @@ struct Watchdog {
             }
         });
     }
-    ~Watchdog() { SetEvent(done.value); if (thread.joinable()) thread.join(); }
+    ~Watchdog() { disarm(); }
+    void disarm() { SetEvent(done.value); if (thread.joinable()) thread.join(); }
 };
 }
 
@@ -147,7 +169,8 @@ int wmain(int argc, wchar_t** argv) {
                     if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
                         throw std::runtime_error("remove previous recording state");
                 }
-                state(path, "RECORDING");
+                // Nothing is captured yet, and a stale COMPLETED state must not survive.
+                if (!state(path, "RECORDING", 2000)) throw std::runtime_error("publish recording state");
                 if (!reply(channel.value, true, path.c_str(), static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t)))) break;
             } else if (p.operation == Data && started && p.bytes) {
                 DWORD consumed = 0;
@@ -164,9 +187,10 @@ int wmain(int argc, wchar_t** argv) {
         // Disconnect/crash without Finish also seals captured input, but is reported as failed.
         writer.seal();
         Watchdog watchdog(path, stopTimeout);
-        state(path, "FINALIZING");
+        state(path, "FINALIZING", 500); // Informational; never give up captured input because of it.
         bool ok = writer.stop() && acceptedFinish;
-        if (ok) state(path, "COMPLETED"); else failure(path);
+        watchdog.disarm(); // The recording is settled; only its state remains to be published.
+        if (ok) state(path, "COMPLETED", 10000); else failure(path);
         return ok ? 0 : 1;
     } catch (...) {
         if (!path.empty()) failure(path);

@@ -64,14 +64,28 @@ int wmain() {
         Config external;
         check(!external.useBuiltin && external.encoder == directory / values.encoder && external.writeStateFile, "saved settings usable by Host");
 
+        // The profile API strips a surrounding pair of quotes when reading.
+        for (const auto* options : {L"\"C:\\my dir\\enc.py\" -o \"C:\\x y\"", L"\"quoted\"", L"'a' 'b'", L"-i - -o \"x y\""}) {
+            auto quoted = values; quoted.encoderOptions = options; quoted.save();
+            check(SettingsValues::load().encoderOptions == options && Config().encoderOptions == options, "quoted arguments round trip");
+            SettingsValues::load().save();
+            check(SettingsValues::load().encoderOptions == options, "repeated save keeps quotes");
+        }
+        // An empty key, as in the sample INI, means the default; an unusably small queue is raised.
+        WritePrivateProfileStringW(L"SET", L"EncoderOptions", L"", iniPath().c_str());
+        WritePrivateProfileStringW(L"SET", L"QueueMiB", L"1", iniPath().c_str());
+        check(Config().encoderOptions == defaultEncoderOptions && Config().capacity == 16u * 1024 * 1024, "backend defaults for empty options and small queue");
+        values.save();
+
         // Failed saves leave the entire original INI intact.
         auto original = bytes(iniPath());
         auto bad = values; bad.darkMode = 3; invalid([&] { bad.save(); }, IDC_THEME);
-        bad = values; bad.queue = L"0";
+        bad = values; bad.queue = L"15";
         invalid([&] { bad.save(); }, IDC_QUEUE);
         check(bytes(iniPath()) == original, "invalid save must not change INI");
         bad = values; bad.timeout = L"601"; invalid([&] { bad.save(); }, IDC_TIMEOUT);
         bad = values; bad.encoder.clear(); invalid([&] { bad.save(); }, IDC_ENCODER_PATH);
+        bad = values; bad.encoderOptions.clear(); invalid([&] { bad.save(); }, IDC_ENCODER_OPTIONS);
         bad = values; bad.tsOptions = L"-o forbidden.ts"; invalid([&] { bad.save(); }, IDC_TS_OPTIONS);
         bad = values; bad.builtin = true; bad.bitrate = L"999999999999999999"; invalid([&] { bad.save(); }, IDC_BITRATE);
         bad = values; bad.builtin = true; bad.threads = L"17"; invalid([&] { bad.save(); }, IDC_THREADS);

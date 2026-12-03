@@ -17,6 +17,7 @@ public:
         config = std::make_unique<Config>();
         if (!config->useBuiltin && !fs::is_regular_file(config->encoder)) return false;
         failed = false;
+        incomplete = false;
         stopping = false;
         accepted = sent = produced = 0;
         encoderAbort = false;
@@ -150,8 +151,8 @@ public:
         const ULONGLONG validateMs = finishPhase();
         if (!FlushFileBuffers(output.value)) fail("Flush output failed", GetLastError());
         const ULONGLONG flushMs = finishPhase();
-        note("Summary: accepted=" + std::to_string(accepted.load()) + " sent=" + std::to_string(sent.load()) + " output=" + std::to_string(produced.load()) + " status=" + (failed ? "FAILED\r\n" : "OK\r\n"));
-        if (failed) {
+        note("Summary: accepted=" + std::to_string(accepted.load()) + " sent=" + std::to_string(sent.load()) + " output=" + std::to_string(produced.load()) + " status=" + status());
+        if (failed || incomplete) {
             Handle marker(CreateFileW((savePath + L".failed.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
             const std::string message = "Incomplete recording. See the .tsreplace.log file. Accepted asynchronous input cannot be replayed.\r\n";
             if (marker) writeAll(marker.value, reinterpret_cast<const BYTE*>(message.data()), message.size());
@@ -175,9 +176,9 @@ public:
             " finalize_ms=" + std::to_string(finalizeMs) +
             " cleanup_ms=" + std::to_string(cleanupMs) +
             " total_ms=" + std::to_string(GetTickCount64() - stopStarted) +
-            " status=" + (failed ? "FAILED\r\n" : "OK\r\n"));
+            " status=" + status());
         log.reset();
-        return !failed;
+        return !failed && !incomplete;
     }
     bool seal() {
         std::lock_guard<std::mutex> lock(queueMutex);
@@ -203,6 +204,7 @@ private:
     size_t queued = 0; // Includes the block currently being sent.
     bool active = false, stopping = false;
     std::atomic<bool> failed{false};
+    std::atomic<bool> incomplete{false}; // Saved normally, but reported as a failed recording.
     std::atomic<bool> encoderAbort{false};
     std::atomic<unsigned long long> accepted{0}, sent{0}, produced{0};
     std::wstring savePath;
@@ -219,6 +221,7 @@ private:
     template<class F> void guarded(F operation) noexcept {
         try { operation(); } catch (...) { failed = true; queueChanged.notify_all(); }
     }
+    const char* status() const { return failed ? "FAILED\r\n" : incomplete ? "INCOMPLETE\r\n" : "OK\r\n"; }
     static DWORD timeLeft(ULONGLONG deadline) {
         auto now = GetTickCount64();
         return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
@@ -378,10 +381,15 @@ private:
                     if (!GetOverlappedResult(replacement.value, &ol, &ignored, FALSE)) throw std::runtime_error("connect replacement pipe failed");
                 }
             }
-            runBuiltinEncoder(config->builtin,
+            const bool complete = runBuiltinEncoder(config->builtin,
                 [this](BYTE* data, int size) { return readEncoder(data, size); },
                 [this](const BYTE* data, int size) { return writeEncoder(data, size); },
-                [this] { return encoderAbort.load() || failed.load(); });
+                [this] { return encoderAbort.load() || failed.load(); },
+                [this](const std::string& message) { note(message + "\r\n"); });
+            if (!complete) {
+                incomplete = true;
+                note("ERROR: A section of the video was dropped; the rest of the recording is kept\r\n");
+            }
             if (!FlushFileBuffers(replacement.value)) throw std::runtime_error("flush replacement pipe failed");
         } catch (const std::exception& error) { fail(error.what(), 0); }
         catch (...) { fail("Built-in encoder failed", 0); }
