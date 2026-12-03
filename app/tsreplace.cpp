@@ -1024,6 +1024,8 @@ TSReplace::TSReplace() :
     m_pcrPIDReplace(0),
     m_vidDTSOutMax(TIMESTAMP_INVALID_VALUE),
     m_vidDTSOut(TIMESTAMP_INVALID_VALUE),
+    m_vidDTSSrcLast(TIMESTAMP_INVALID_VALUE),
+    m_vidDTSSrcPending(TIMESTAMP_INVALID_VALUE),
     m_vidFirstFramePTS(TIMESTAMP_INVALID_VALUE),
     m_vidFirstKeyPTS(TIMESTAMP_INVALID_VALUE),
     m_startPoint(TSRReplaceStartPoint::KeyframPts),
@@ -1784,7 +1786,7 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
 RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
     // 参考: https://txqz.net/memo/2012-0916-1729.html
     const auto psi = result.psi.get();
-    if (psi->section_length < 9) {
+    if (!psi || psi->section_length < 9) {
         return RGY_ERR_INVALID_BINARY;
     }
     const uint8_t *const table = psi->data;
@@ -2037,6 +2039,25 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
         writePacket(&pkt);
     }
     return RGY_ERR_NONE;
+}
+
+// 壊れたPESヘッダのDTSを1つ採用するだけで、置換映像の出力時計が大きく飛んで戻らなくなる。
+// 1秒を超える変化は、次のフレームが続きの時刻であることを確認してから採用する。
+bool TSReplace::acceptVideoDTS(const int64_t dts) {
+    if (dts == TIMESTAMP_INVALID_VALUE) {
+        return false;
+    }
+    if (m_vidDTSSrcLast != TIMESTAMP_INVALID_VALUE
+        && std::abs(diffTimestampTsAMinusB(dts, m_vidDTSSrcLast)) > TS_TIMEBASE) {
+        const auto pendingDiff = diffTimestampTsAMinusB(dts, m_vidDTSSrcPending); // 確認待ちがなければ0
+        if (pendingDiff <= 0 || pendingDiff > 10 * TS_TIMEBASE) {
+            m_vidDTSSrcPending = dts;
+            return false;
+        }
+    }
+    m_vidDTSSrcLast = dts;
+    m_vidDTSSrcPending = TIMESTAMP_INVALID_VALUE;
+    return true;
 }
 
 int64_t TSReplace::getOrigPtsOffset() {
@@ -2666,7 +2687,9 @@ RGY_ERR TSReplace::restruct() {
                             writeReplacedPCR(mapToOutput(ret.pcr));
                         }
                         if (tspkt->header.PayloadStartFlag) {
-                            m_vidDTSOut = mapToOutput(ret.dts);
+                            if (acceptVideoDTS(ret.dts)) {
+                                m_vidDTSOut = mapToOutput(ret.dts);
+                            }
                             if (m_vidFirstFramePTS == TIMESTAMP_INVALID_VALUE) {
                                 m_vidFirstFramePTS = ret.pts;
                                 //AddMessage(RGY_LOG_INFO, _T("First Video PTS:     %11lld\n"), m_vidFirstFramePTS);

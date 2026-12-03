@@ -273,6 +273,7 @@ protected:
     RGY_ERR writeReplacedVideo();
     RGY_ERR writeReplacedVideo(AVPacket *pkt);
     int64_t getOrigPtsOffset();
+    bool acceptVideoDTS(const int64_t dts);
     void pushPESPTS(std::vector<uint8_t>& buf, const int64_t pts, const uint8_t top4bit);
     bool isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_t size);
     uint8_t getvideoDecCtrlEncodeFormat(const int height);
@@ -357,6 +358,8 @@ protected:
     // 比較・演算は必ず同じ時間軸同士で行うこと。
     int64_t m_vidDTSOutMax;     // 動画フレームDTS最大値(出力制御用)
     int64_t m_vidDTSOut;        // 直前の動画フレームのDTS
+    int64_t m_vidDTSSrcLast;    // 最後に採用した元動画のDTS
+    int64_t m_vidDTSSrcPending; // 大きく飛んだため、次のフレームでの確認待ちのDTS
     int64_t m_vidFirstFramePTS; // 最初の動画フレームのPTS
     int64_t m_vidFirstKeyPTS;   // 最初の動画キーフレームのPTS
     TSRReplaceStartPoint m_startPoint; // 起点モード
