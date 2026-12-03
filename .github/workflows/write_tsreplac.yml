@@ -28,7 +28,7 @@ jobs:
       matrix:
         architecture: [x64, x86]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build static FFmpeg and OpenH264
         shell: pwsh
         run: ./Write_TSReplac/prepare-ffmpeg.ps1 -Architecture ${{ matrix.architecture }} -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
@@ -41,7 +41,7 @@ jobs:
       - name: Package corresponding sources
         shell: pwsh
         run: python Write_TSReplac/package_sources.py --vcpkg-root $env:VCPKG_INSTALLATION_ROOT --output work/Write_TSReplac-sources.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Write_TSReplac-${{ matrix.architecture }}
           path: |
