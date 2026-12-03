@@ -28,7 +28,7 @@ def main():
                    "-map", "1:a", "-map", "2:a", "-c:v", "mpeg2video", "-b:v", "5M",
                    "-g", "15", "-c:a", "aac", "-b:a", "128k", "-mpegts_service_id", "101"]
         if mode == "interlaced":
-            command += ["-flags", "+ildct+ilme", "-top", "1"]
+            command += ["-flags", "+ildct+ilme", "-vf", "setfield=tff"]
         command += ["-f", "mpegts", source]
         run(command)
         original = source.read_bytes()

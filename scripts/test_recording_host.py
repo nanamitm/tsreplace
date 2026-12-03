@@ -1,6 +1,7 @@
 """Real recording tests: self-contained Host, DLL unload, overlapping finalization and failure."""
 import argparse
 import random
+import re
 import ctypes as C
 import os
 import shutil
@@ -259,6 +260,21 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
     target, log = record("small", small, BuiltinEncoder="auto")
     assert fallback in log and cpu in log, log
     assert video_pts(ffmpeg, small) == video_pts(ffmpeg, target)
+    # Every encoder must describe the colors as the input does, including when it does not describe them.
+    for color in ("bt709", "smpte170m", "unknown"):
+        source = runtime / f"color-{color}.ts"
+        tags = f"setparams=color_primaries={color}:color_trc={color}:colorspace={color}"
+        run([ffmpeg, "-v", "error", "-y", "-i", sources[0], "-map", "0:v", "-map", "0:a", "-c:a", "copy", "-vf", tags,
+             "-c:v", "mpeg2video", "-b:v", "5M", "-mpegts_service_id", "101", "-f", "mpegts", source])
+        for name in ("cpu", *available):
+            target, log = record(f"{name}-{source.stem}", source, BuiltinEncoder=name)
+            for path in (source, target):
+                result = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(path), "-map", "0:v", "-vf", "showinfo", "-f", "null", "-"],
+                                        capture_output=True, check=True).stderr.decode(errors="replace")
+                found = set(re.findall(r"color_space:(\S+) color_primaries:(\S+) color_trc:(\S+)", result))
+                assert found == {(color,) * 3}, (path.name, found)
+            validate(ffmpeg, source, target)
+    print(f"PASS color description kept: {', '.join(('cpu', *available))}", flush=True)
     resized = runtime / "resized-gpu.ts"
     resized.write_bytes(sources[0].read_bytes() + (runtime / "resized.ts").read_bytes())
     for name, encoder in backends.items():
@@ -286,7 +302,7 @@ def real_time(ffmpeg, host, runtime):
          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-f", "lavfi", "-i",
          "sine=frequency=880:sample_rate=48000", "-t", str(seconds), "-map", "0:v", "-map", "1:a", "-map", "2:a",
          "-c:v", "mpeg2video", "-b:v", "14M", "-maxrate", "20M", "-bufsize", "8M", "-g", "15", "-bf", "2",
-         "-flags", "+ildct+ilme", "-top", "1", "-c:a", "aac", "-mpegts_service_id", "101", "-f", "mpegts", source])
+         "-flags", "+ildct+ilme", "-vf", "setfield=tff", "-c:a", "aac", "-mpegts_service_id", "101", "-f", "mpegts", source])
     configure(runtime, BuiltinThreads=0, BuiltinBitrateKbps=4000)
     target.unlink(missing_ok=True)
     api = Api(runtime / "Write_TSReplac.dll")
@@ -330,7 +346,7 @@ def main():
                    "sine=frequency=880:sample_rate=48000", "-t", "8", "-map", "0:v",
                    "-map", "1:a", "-map", "2:a", "-c:v", "mpeg2video", "-b:v", "5M",
                    "-g", "15", "-c:a", "aac", "-b:a", "128k", "-mpegts_service_id", "101"]
-        if mode == "interlaced": command += ["-flags", "+ildct+ilme", "-top", "1"]
+        if mode == "interlaced": command += ["-flags", "+ildct+ilme", "-vf", "setfield=tff"]
         run(command + ["-f", "mpegts", source])
         assert len(video_pts(args.ffmpeg, source)) == 240
         sources.append(source)

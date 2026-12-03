@@ -61,6 +61,7 @@ wwwcと同じ`darkmodelib`をDLLへ静的リンクし、タイトルバー、入
 - 実際に使ったエンコーダと切り替えの理由は`.tsreplace.log`に、FFmpegの詳しいエラーは`.core.log`に記録します。
 - NVENCとAMFが担当するのは圧縮だけです。デコードとインタレ解除はCPUで行います。`BuiltinThreads`はその2つに適用されます。
 - `BuiltinBitrateKbps`は平均の目標値です。NVENCとAMFでは瞬間的に最大2倍まで使います。
+- 色情報（原色・伝達特性・マトリクス）は、どのエンコーダでも入力映像の記述を引き継ぎます。
 
 QSVEncCを使用する例:
 

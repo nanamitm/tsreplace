@@ -8,6 +8,7 @@
 #include <thread>
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersrc.h>
@@ -34,6 +35,7 @@ struct Pipeline {
     AVIOContext* outputIO = nullptr;
     AVCodecContext* decoder = nullptr;
     AVCodecContext* encoder = nullptr;
+    AVBSFContext* colorTags = nullptr; // Only used with AMF.
     AVFilterGraph* graph = nullptr;
     AVFilterContext* source = nullptr;
     AVFilterContext* sink = nullptr;
@@ -54,6 +56,7 @@ struct Pipeline {
         av_frame_free(&frame); av_frame_free(&filtered);
         avfilter_graph_free(&graph);
         avcodec_free_context(&decoder); avcodec_free_context(&encoder);
+        av_bsf_free(&colorTags);
         avformat_close_input(&input);
         if (output) { output->pb = nullptr; avformat_free_context(output); }
         if (inputIO) av_freep(&inputIO->buffer);
@@ -215,8 +218,23 @@ struct Pipeline {
         if (!stream) throw std::bad_alloc();
         stream->time_base = encoder->time_base;
         verify(avcodec_parameters_from_context(stream->codecpar, encoder), "copy encoder parameters");
+        if (!strcmp(encoder->codec->name, "h264_amf")) prepareColorTags(stream->codecpar);
         verify(avformat_write_header(output, nullptr), "write TS header");
         headerWritten = true;
+    }
+    // AMF describes colors with its own profiles: it drops the primaries and the BT.601 matrix, and
+    // writes BT.709 when the input says nothing. Put the values of the input back into the SPS.
+    void prepareColorTags(AVCodecParameters* parameters) {
+        const auto* filter = av_bsf_get_by_name("h264_metadata");
+        if (!filter) throw std::runtime_error("h264_metadata filter is missing");
+        verify(av_bsf_alloc(filter, &colorTags), "allocate color tag filter");
+        verify(avcodec_parameters_copy(colorTags->par_in, parameters), "copy color tag parameters");
+        colorTags->time_base_in = encoder->time_base;
+        verify(av_opt_set_int(colorTags->priv_data, "colour_primaries", encoder->color_primaries, 0), "set color primaries");
+        verify(av_opt_set_int(colorTags->priv_data, "transfer_characteristics", encoder->color_trc, 0), "set color transfer");
+        verify(av_opt_set_int(colorTags->priv_data, "matrix_coefficients", encoder->colorspace, 0), "set color matrix");
+        verify(av_bsf_init(colorTags), "open color tag filter");
+        verify(avcodec_parameters_copy(parameters, colorTags->par_out), "copy color tag output parameters");
     }
     static const char* backendName(BuiltinBackend backend) { return backend == BuiltinBackend::Nvenc ? "NVENC" : "AMF"; }
     // Leaves encoder null on failure.
@@ -311,6 +329,11 @@ struct Pipeline {
             int result = avcodec_receive_packet(encoder, encoded);
             if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return;
             verify(result, "receive encoded packet");
+            if (colorTags) {
+                // This filter returns exactly one packet for each one sent, so it never needs a flush.
+                verify(av_bsf_send_packet(colorTags, encoded), "send packet to color tag filter");
+                verify(av_bsf_receive_packet(colorTags, encoded), "receive packet from color tag filter");
+            }
             av_packet_rescale_ts(encoded, encoder->time_base, output->streams[0]->time_base);
             encoded->stream_index = 0;
             verify(av_interleaved_write_frame(output, encoded), "mux video");
