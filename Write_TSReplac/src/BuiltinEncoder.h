@@ -5,7 +5,7 @@
 
 enum class BuiltinBackend { Auto, Nvenc, Amf, Cpu }; // Auto tries NVENC, then AMF, then the CPU.
 struct BuiltinEncoderSettings {
-    BuiltinBackend backend = BuiltinBackend::Cpu;
+    BuiltinBackend backend = BuiltinBackend::Auto;
     int bitrateKbps = 4000;
     int gop = 60;
     int threads = 0;

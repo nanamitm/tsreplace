@@ -28,7 +28,7 @@ HostPath=TSReplacHost.exe
 TsreplaceOptions=
 EncoderPath=
 EncoderOptions=
-BuiltinEncoder=cpu
+BuiltinEncoder=auto
 BuiltinBitrateKbps=4000
 BuiltinGop=60
 BuiltinThreads=0
@@ -45,16 +45,18 @@ DarkMode=2
 
 wwwcと同じ`darkmodelib`をDLLへ静的リンクし、タイトルバー、入力欄、ボタン、チェックボックス、メッセージボックスなどを配色します。テーマの適用は設定画面とその所有ダイアログに限定します。TVTest/EDCB全体の表示モードやWindows設定は変更しません。共通コントロールv6の有効化も設定画面の呼び出し中だけ行います。参照先のシェル部品はWindows側のテーマ設定にも依存します。
 
-`EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、H.264へ圧縮します。圧縮には既定でOpenH264（CPU）を使い、`BuiltinEncoder`でNVENC（NVIDIA GPU）とAMF（AMD GPU・APU）も選べます。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。エンコードは画面を最大4分割して並列に処理します（`BuiltinThreads=1`では分割しません）。実時間に間に合うかどうかはCPUと映像によります。間に合わない場合は入力キューが満杯になり録画が失敗するため、`BuiltinEncoder`でNVENCかAMFを選ぶか、`EncoderPath`でハードウェアエンコーダを使用してください。
+`EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、H.264へ圧縮します。圧縮には既定でNVENC（NVIDIA GPU）かAMF（AMD GPU・APU）を使い、どちらも使えなければOpenH264（CPU）を使います。`BuiltinEncoder`で固定もできます。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。エンコードは画面を最大4分割して並列に処理します（`BuiltinThreads=1`では分割しません）。OpenH264で実時間に間に合うかどうかはCPUと映像によります。間に合わない場合は入力キューが満杯になり録画が失敗するため、NVENCかAMFが使えるPCで録画するか、`EncoderPath`でハードウェアエンコーダを使用してください。
 
 `BuiltinEncoder`の値は次の4つです。GUIでは「処理方式」で選びます。
 
 | 値 | 動作 |
 | --- | --- |
-| `cpu`（既定） | OpenH264を使用 |
+| `auto`（既定） | NVENC、AMF、OpenH264の順に試し、最初に使えたものを使用 |
 | `nvenc` | NVENCだけを使用。使えなければ録画は失敗 |
 | `amf` | AMFだけを使用。使えなければ録画は失敗 |
-| `auto` | NVENC、AMF、OpenH264の順に試し、最初に使えたものを使用 |
+| `cpu` | OpenH264を使用 |
+
+値がない場合や上記以外の値は`auto`として扱います。どのPCでも同じエンコーダにしたい場合は`cpu`を指定してください。
 
 - NVENCには対応するNVIDIA GPU、AMFにはH.264エンコード機能を持つAMDのGPUまたはAPUと、それぞれ組み込んだFFmpegが必要とする版以降のドライバーが必要です。ドライバーのDLLは使用時に読み込むため、GPUのないPCでも同じHostが動作します。
 - `auto`の切り替えは、録画開始時にGPUのエンコーダを使えなかった場合（GPUなし、ドライバーが古い、同時エンコード数の上限、対応外の映像サイズなど）だけです。開始時に灰色の画像を4フレーム試しに圧縮し、結果が返ることまで確認します。それまでの入力はキューに残るため、映像は失われません。録画の途中でGPUのエンコーダが失敗した場合は切り替えず、録画は失敗になります。

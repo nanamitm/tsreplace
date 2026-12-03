@@ -59,13 +59,13 @@ inline std::wstring readEncoderOptions() {
     auto value = readSetting(L"EncoderOptions", L"");
     return value.empty() ? std::wstring(defaultEncoderOptions) : value;
 }
-// Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means the CPU.
+// Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means auto.
 constexpr const wchar_t* backendNames[] = {L"auto", L"nvenc", L"amf", L"cpu"};
 inline BuiltinBackend readBackend() {
     const auto value = readSetting(L"BuiltinEncoder", L"");
-    for (int i = 0; i < static_cast<int>(BuiltinBackend::Cpu); ++i)
+    for (int i = 0; i <= static_cast<int>(BuiltinBackend::Cpu); ++i)
         if (_wcsicmp(value.c_str(), backendNames[i]) == 0) return static_cast<BuiltinBackend>(i);
-    return BuiltinBackend::Cpu;
+    return BuiltinBackend::Auto;
 }
 inline fs::path resolve(const std::wstring& value) {
     fs::path path(value);

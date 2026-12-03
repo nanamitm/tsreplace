@@ -48,7 +48,7 @@ class Api:
 
 def configure(runtime, **values):
     defaults = dict(HostPath="TSReplacHost.exe", EncoderPath="", EncoderOptions="",
-                    TsreplaceOptions="--service 101", BuiltinBitrateKbps=1000,
+                    TsreplaceOptions="--service 101", BuiltinEncoder="cpu", BuiltinBitrateKbps=1000,
                     BuiltinThreads=2, QueueMiB=64, StopTimeoutSec=30, WriteStateFile=1)
     defaults.update(values)
     ini = runtime / "Write_TSReplac.ini"
@@ -222,7 +222,7 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
 
     fallback, cpu = "no GPU encoder is available, using the CPU instead", "Encoder: libopenh264"
     backends = {"nvenc": "Encoder: h264_nvenc", "amf": "Encoder: h264_amf"}
-    target, log = record("default", sources[0])
+    target, log = record("cpu", sources[0], BuiltinEncoder="cpu")
     assert cpu in log and "NVENC" not in log and "AMF" not in log, log
     # Asking for one GPU encoder either uses exactly that one or fails the recording.
     available = []
@@ -250,9 +250,10 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
         print("PASS without NVENC: auto uses the next encoder without losing video, nvenc fails the recording", flush=True)
     finally:
         del os.environ["CUDA_VISIBLE_DEVICES"]
-    target, log = record("auto", sources[0], BuiltinEncoder="auto")
-    assert (backends[available[0]] if available else cpu) in log, log
-    validate(ffmpeg, sources[0], target)
+    for name, value in (("auto", "auto"), ("default", None)):
+        target, log = record(name, sources[0], BuiltinEncoder=value)
+        assert (backends[available[0]] if available else cpu) in log, log
+        validate(ffmpeg, sources[0], target)
     # GPU encoders cannot encode pictures this small, which must also reach the fallback.
     small = runtime / "small.ts"
     run([ffmpeg, "-v", "error", "-y", "-i", sources[0], "-map", "0:v", "-map", "0:a", "-c:a", "copy", "-vf", "scale=96:32",

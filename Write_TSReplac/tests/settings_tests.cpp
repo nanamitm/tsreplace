@@ -28,13 +28,13 @@ int wmain() {
         { std::ofstream file(directory / L"TSReplacHost.exe"); file << "test"; }
         { std::ofstream file(directory / L"外部 encoder.exe"); file << "test"; }
         auto values = SettingsValues::load();
-        check(values.builtin && values.backend == BuiltinBackend::Cpu && !values.stateFile && values.passthrough && values.bitrate == L"4000" && values.darkMode == 2, "missing INI defaults");
+        check(values.builtin && values.backend == BuiltinBackend::Auto && !values.stateFile && values.passthrough && values.bitrate == L"4000" && values.darkMode == 2, "missing INI defaults");
         check(!fs::exists(iniPath()), "opening settings must not create the INI");
         values.save();
         auto saved = bytes(iniPath());
         check(saved.size() >= 2 && static_cast<unsigned char>(saved[0]) == 0xff && static_cast<unsigned char>(saved[1]) == 0xfe, "new INI must be UTF-16LE");
         Config backend;
-        check(backend.useBuiltin && backend.builtin.backend == BuiltinBackend::Cpu && backend.builtin.bitrateKbps == 4000 && !backend.writeStateFile && backend.passthrough, "GUI defaults match backend");
+        check(backend.useBuiltin && backend.builtin.backend == BuiltinBackend::Auto && backend.builtin.bitrateKbps == 4000 && !backend.writeStateFile && backend.passthrough, "GUI defaults match backend");
 
         // Preserve user comments, keys and sections while migrating a UTF-8 INI to UTF-16.
         { std::ofstream file(iniPath(), std::ios::binary | std::ios::trunc); file << "; 設定メモ\r\n[SET]\r\nUnknownKey=keep\r\n[OTHER]\r\n日本語=保持\r\n"; }
@@ -116,7 +116,7 @@ int wmain() {
         WritePrivateProfileStringW(L"SET", L"BuiltinEncoder", L"NVENC", iniPath().c_str());
         check(readBackend() == BuiltinBackend::Nvenc, "built-in encoder is case insensitive");
         WritePrivateProfileStringW(L"SET", L"BuiltinEncoder", L"unknown", iniPath().c_str());
-        check(readBackend() == BuiltinBackend::Cpu, "unknown built-in encoder falls back to the CPU");
+        check(readBackend() == BuiltinBackend::Auto, "unknown built-in encoder means auto");
         WritePrivateProfileStringW(L"SET", L"DarkMode", L"999", iniPath().c_str());
         check(SettingsValues::load().darkMode == 2, "unknown theme mode falls back to Windows");
         values.builtin = true; values.stateFile = false; values.save();

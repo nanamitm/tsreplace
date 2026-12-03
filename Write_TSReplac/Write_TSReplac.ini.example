@@ -5,9 +5,9 @@ TsreplaceOptions=
 ; Empty / missing EncoderPath uses the Host built-in static FFmpeg encoder.
 EncoderPath=
 EncoderOptions=
-; Built-in encoder: cpu = OpenH264 (default), nvenc = NVIDIA GPU only, amf = AMD GPU only,
-; auto = NVENC, AMF or OpenH264, whichever is available first.
-BuiltinEncoder=cpu
+; Built-in encoder: auto = NVENC, AMF or OpenH264, whichever is available first (default),
+; nvenc = NVIDIA GPU only, amf = AMD GPU only, cpu = OpenH264.
+BuiltinEncoder=auto
 BuiltinBitrateKbps=4000
 BuiltinGop=60
 BuiltinThreads=0
