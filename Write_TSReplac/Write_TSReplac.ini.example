@@ -2,9 +2,11 @@
 [SET]
 HostPath=TSReplacHost.exe
 TsreplaceOptions=
-; Empty / missing EncoderPath uses the Host built-in static FFmpeg/OpenH264 encoder.
+; Empty / missing EncoderPath uses the Host built-in static FFmpeg encoder.
 EncoderPath=
 EncoderOptions=
+; Built-in encoder: cpu = OpenH264 (default), nvenc = NVIDIA GPU only, auto = NVENC if available, otherwise OpenH264.
+BuiltinEncoder=cpu
 BuiltinBitrateKbps=4000
 BuiltinGop=60
 BuiltinThreads=0

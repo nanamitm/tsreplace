@@ -59,6 +59,14 @@ inline std::wstring readEncoderOptions() {
     auto value = readSetting(L"EncoderOptions", L"");
     return value.empty() ? std::wstring(defaultEncoderOptions) : value;
 }
+// Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means the CPU.
+constexpr const wchar_t* backendNames[] = {L"auto", L"nvenc", L"cpu"};
+inline BuiltinBackend readBackend() {
+    const auto value = readSetting(L"BuiltinEncoder", L"");
+    for (int i = 0; i < 2; ++i)
+        if (_wcsicmp(value.c_str(), backendNames[i]) == 0) return static_cast<BuiltinBackend>(i);
+    return BuiltinBackend::Cpu;
+}
 inline fs::path resolve(const std::wstring& value) {
     fs::path path(value);
     return path.is_absolute() ? path : iniPath().parent_path() / path;
@@ -120,6 +128,7 @@ struct Config {
         encoderOptions = readEncoderOptions();
         capacity = static_cast<size_t>(std::clamp(GetPrivateProfileIntW(L"SET", L"QueueMiB", 64, iniPath().c_str()), minQueueMiB, maxQueueMiB)) * 1024 * 1024;
         timeout = std::clamp(GetPrivateProfileIntW(L"SET", L"StopTimeoutSec", 60, iniPath().c_str()), 1u, 600u) * 1000;
+        builtin.backend = readBackend();
         builtin.bitrateKbps = static_cast<int>(std::clamp(GetPrivateProfileIntW(L"SET", L"BuiltinBitrateKbps", 4000, iniPath().c_str()), 100u, 50000u));
         builtin.gop = static_cast<int>(std::clamp(GetPrivateProfileIntW(L"SET", L"BuiltinGop", 60, iniPath().c_str()), 1u, 600u));
         builtin.threads = static_cast<int>(std::min(GetPrivateProfileIntW(L"SET", L"BuiltinThreads", 0, iniPath().c_str()), 16u));

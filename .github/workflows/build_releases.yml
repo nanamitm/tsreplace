@@ -183,6 +183,7 @@ jobs:
           mkdir tsreplace_Release\licenses
           copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\ffmpeg\copyright tsreplace_Release\licenses\FFmpeg-LGPL.txt
           copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\openh264\copyright tsreplace_Release\licenses\OpenH264-BSD.txt
+          copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\ffnvcodec\copyright tsreplace_Release\licenses\nv-codec-headers-MIT.txt
           copy app\LICENSE tsreplace_Release\licenses\tsreplace-MIT.txt
           7z a -mx9 tsreplace_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z .\tsreplace_Release\*
 

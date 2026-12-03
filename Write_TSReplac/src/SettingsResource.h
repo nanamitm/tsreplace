@@ -19,3 +19,4 @@
 
 #define IDC_THEME 1017
 #define IDC_PASSTHROUGH 1018
+#define IDC_BACKEND 1019

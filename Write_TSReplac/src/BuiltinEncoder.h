@@ -3,7 +3,9 @@
 #include <functional>
 #include <string>
 
+enum class BuiltinBackend { Auto, Nvenc, Cpu }; // Auto uses the CPU when NVENC cannot be opened.
 struct BuiltinEncoderSettings {
+    BuiltinBackend backend = BuiltinBackend::Cpu;
     int bitrateKbps = 4000;
     int gop = 60;
     int threads = 0;
@@ -12,7 +14,7 @@ struct BuiltinEncoderSettings {
 
 // Read: positive bytes, zero for EOF, negative for cancellation.
 // Write: return the number of bytes, or a negative error.
-// Log: damaged input that was skipped without ending the recording.
+// Log: the encoder in use, and damaged input that was skipped without ending the recording.
 // Returns false when a substantial part of the video had to be dropped.
 bool runBuiltinEncoder(const BuiltinEncoderSettings& settings,
     const std::function<int(uint8_t*, int)>& read,

@@ -28,6 +28,7 @@ HostPath=TSReplacHost.exe
 TsreplaceOptions=
 EncoderPath=
 EncoderOptions=
+BuiltinEncoder=cpu
 BuiltinBitrateKbps=4000
 BuiltinGop=60
 BuiltinThreads=0
@@ -44,7 +45,21 @@ DarkMode=2
 
 wwwcと同じ`darkmodelib`をDLLへ静的リンクし、タイトルバー、入力欄、ボタン、チェックボックス、メッセージボックスなどを配色します。テーマの適用は設定画面とその所有ダイアログに限定します。TVTest/EDCB全体の表示モードやWindows設定は変更しません。共通コントロールv6の有効化も設定画面の呼び出し中だけ行います。参照先のシェル部品はWindows側のテーマ設定にも依存します。
 
-`EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、OpenH264でH.264へ圧縮します。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。エンコードは画面を最大4分割して並列に処理します（`BuiltinThreads=1`では分割しません）。実時間に間に合うかどうかはCPUと映像によります。間に合わない場合は入力キューが満杯になり録画が失敗するため、`EncoderPath`でハードウェアエンコーダを使用してください。
+`EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、H.264へ圧縮します。圧縮には既定でOpenH264（CPU）を使い、`BuiltinEncoder`でNVENC（NVIDIA GPU）も選べます。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。エンコードは画面を最大4分割して並列に処理します（`BuiltinThreads=1`では分割しません）。実時間に間に合うかどうかはCPUと映像によります。間に合わない場合は入力キューが満杯になり録画が失敗するため、`BuiltinEncoder`でNVENCを選ぶか、`EncoderPath`でハードウェアエンコーダを使用してください。
+
+`BuiltinEncoder`の値は次の3つです。GUIでは「処理方式」で選びます。
+
+| 値 | 動作 |
+| --- | --- |
+| `cpu`（既定） | OpenH264を使用 |
+| `nvenc` | NVENCだけを使用。使えなければ録画は失敗 |
+| `auto` | NVENCを使用し、使えなければOpenH264へ切り替え |
+
+- NVENCには対応するNVIDIA GPUと、組み込んだFFmpegが必要とする版以降のドライバーが必要です。ドライバーのDLLは使用時に読み込むため、GPUのないPCでも同じHostが動作します。
+- `auto`の切り替えは、録画開始時にNVENCを開けなかった場合（GPUなし、ドライバーが古い、同時エンコード数の上限、対応外の映像サイズなど）だけです。それまでの入力はキューに残るため、映像は失われません。録画の途中でNVENCが失敗した場合は切り替えず、録画は失敗になります。
+- 実際に使ったエンコーダと切り替えの理由は`.tsreplace.log`に、FFmpegの詳しいエラーは`.core.log`に記録します。
+- NVENCが担当するのは圧縮だけです。デコードとインタレ解除はCPUで行います。`BuiltinThreads`はその2つに適用されます。
+- `BuiltinBitrateKbps`は平均の目標値です。NVENCでは瞬間的に最大2倍まで使います。
 
 QSVEncCを使用する例:
 
@@ -129,7 +144,7 @@ Windows、Visual Studio C++、CMake、Windows SDKが必要です。
 .\Write_TSReplac\build.ps1 -Architecture x64
 ```
 
-`-Architecture x86`も用意しています。静的ライブラリは`work/vcpkg-installed/<architecture>-windows-static`です。別の場所は`-FFmpegRoot`で指定できます。FFmpegの`core,avcodec,avformat,avfilter,swscale,openh264`を使用し、GPL/nonfree/x264は有効にしません。
+`-Architecture x86`も用意しています。静的ライブラリは`work/vcpkg-installed/<architecture>-windows-static`です。別の場所は`-FFmpegRoot`で指定できます。FFmpegの`core,avcodec,avformat,avfilter,swscale,openh264,nvcodec`を使用し、GPL/nonfree/x264は有効にしません。
 
 出力は`Write_TSReplac/build/<architecture>/Release/`のDLL、Host.exe、単体CLIのtsreplace.exeです。CMakeはバージョンヘッダーのフォールバックも生成するため、上流の事前ビルドスクリプトは不要です。
 
@@ -141,8 +156,8 @@ CTestは実際のDLL/Hostを使い、ABI、並列コントロール、ファイ�
 python scripts/test_recording_host.py --plugin <Write_TSReplac.dll> --host <TSReplacHost.exe> --ffmpeg <検証用ffmpeg.exe>
 ```
 
-プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
+プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。GPUを隠した状態での`auto`の切り替えも確認し、NVENCが使えるPCではNVENCの出力も検証します。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
 
 ## ライセンス
 
-本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clauseです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。
+本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clause、NVENC用のヘッダー（nv-codec-headers）はMITです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。

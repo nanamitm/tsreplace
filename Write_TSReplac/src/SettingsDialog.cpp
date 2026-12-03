@@ -24,7 +24,7 @@ std::wstring arguments(std::wstring value) {
 }
 void modeChanged(HWND dialog) {
     const bool builtin = IsDlgButtonChecked(dialog, IDC_BUILTIN) == BST_CHECKED;
-    for (int id : {IDC_BITRATE, IDC_GOP, IDC_THREADS}) EnableWindow(GetDlgItem(dialog, id), builtin);
+    for (int id : {IDC_BACKEND, IDC_BITRATE, IDC_GOP, IDC_THREADS}) EnableWindow(GetDlgItem(dialog, id), builtin);
     for (int id : {IDC_ENCODER_PATH, IDC_ENCODER_BROWSE, IDC_ENCODER_OPTIONS}) EnableWindow(GetDlgItem(dialog, id), !builtin);
 }
 SettingsTheme* theme(HWND dialog) { return reinterpret_cast<SettingsTheme*>(GetWindowLongPtrW(dialog, DWLP_USER)); }
@@ -36,6 +36,7 @@ void fill(HWND dialog, const SettingsValues& values) {
     SendDlgItemMessageW(dialog, IDC_THEME, CB_SETCURSEL, values.darkMode == 0 ? 1 : values.darkMode == 1 ? 2 : 0, 0);
     if (theme(dialog)) theme(dialog)->setMode(values.darkMode);
     CheckRadioButton(dialog, IDC_BUILTIN, IDC_EXTERNAL, values.builtin ? IDC_BUILTIN : IDC_EXTERNAL);
+    SendDlgItemMessageW(dialog, IDC_BACKEND, CB_SETCURSEL, static_cast<WPARAM>(values.backend), 0);
     for (const auto& entry : std::vector<std::pair<int, std::wstring>>{
         {IDC_HOST_PATH, values.host}, {IDC_ENCODER_PATH, values.encoder}, {IDC_ENCODER_OPTIONS, values.encoderOptions},
         {IDC_TS_OPTIONS, values.tsOptions}, {IDC_BITRATE, values.bitrate}, {IDC_GOP, values.gop},
@@ -49,6 +50,8 @@ SettingsValues collect(HWND dialog) {
     SettingsValues values;
     values.darkMode = selectedTheme(dialog);
     values.builtin = IsDlgButtonChecked(dialog, IDC_BUILTIN) == BST_CHECKED;
+    const auto backend = SendDlgItemMessageW(dialog, IDC_BACKEND, CB_GETCURSEL, 0, 0);
+    if (backend >= 0) values.backend = static_cast<BuiltinBackend>(backend);
     values.stateFile = IsDlgButtonChecked(dialog, IDC_STATE_FILE) == BST_CHECKED;
     values.passthrough = IsDlgButtonChecked(dialog, IDC_PASSTHROUGH) == BST_CHECKED;
     values.host = trim(text(dialog, IDC_HOST_PATH));
@@ -97,6 +100,8 @@ INT_PTR CALLBACK procedure(HWND dialog, UINT message, WPARAM wParam, LPARAM lPar
             theme(dialog)->attach(dialog);
             for (const auto* name : {L"Windowsに合わせる", L"ライト", L"ダーク"})
                 SendDlgItemMessageW(dialog, IDC_THEME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+            for (const auto* name : {L"自動（NVENC優先）", L"NVIDIA NVENC", L"CPU（OpenH264）"}) // Order of BuiltinBackend.
+                SendDlgItemMessageW(dialog, IDC_BACKEND, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
             for (int id : {IDC_HOST_PATH, IDC_ENCODER_PATH, IDC_ENCODER_OPTIONS, IDC_TS_OPTIONS})
                 SendDlgItemMessageW(dialog, id, EM_SETLIMITTEXT, 32766, 0);
             for (int id : {IDC_BITRATE, IDC_GOP, IDC_THREADS, IDC_QUEUE, IDC_TIMEOUT})

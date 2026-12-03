@@ -1,5 +1,6 @@
 #include "BuiltinEncoder.h"
 #include <algorithm>
+#include <climits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -183,30 +184,19 @@ struct Pipeline {
         width = frame->width; height = frame->height;
         AVRational fps = av_guess_frame_rate(input, video, nullptr);
         if (fps.num <= 0 || fps.den <= 0) fps = {30000, 1001};
-        const auto* codec = avcodec_find_encoder_by_name("libopenh264");
-        if (!codec) throw std::runtime_error("static FFmpeg has no libopenh264 encoder");
-        encoder = avcodec_alloc_context3(codec);
-        if (!encoder) throw std::bad_alloc();
-        encoder->width = width; encoder->height = height;
-        encoder->pix_fmt = AV_PIX_FMT_YUV420P;
-        encoder->sample_aspect_ratio = pixelAspect(frame);
-        encoder->time_base = {1, 90000};
-        encoder->framerate = fps;
-        encoder->bit_rate = static_cast<int64_t>(settings.bitrateKbps) * 1000;
-        encoder->gop_size = settings.gop;
-        encoder->max_b_frames = 0;
-        encoder->profile = AV_PROFILE_H264_MAIN;
-        encoder->thread_count = threadCount();
-        // OpenH264 only runs in parallel across slices, on at most four threads. A single slice
-        // uses one core, which is too slow to encode 1440x1080 broadcasts in real time.
-        encoder->slices = std::min({threadCount(), 4, std::max(1, height / 16)});
-        encoder->color_primaries = frame->color_primaries;
-        encoder->color_trc = frame->color_trc;
-        encoder->colorspace = frame->colorspace;
-        encoder->color_range = frame->color_range;
-        verify(av_opt_set(encoder->priv_data, "rc_mode", "bitrate", 0), "set bitrate control");
-        verify(av_opt_set_int(encoder->priv_data, "allow_skip_frames", 0, 0), "disable frame skipping");
-        verify(avcodec_open2(encoder, codec, nullptr), "open built-in H.264 encoder");
+        // The input waits in the queue while the encoder is chosen, so a fallback here loses no video.
+        if (settings.backend != BuiltinBackend::Cpu) {
+            const int result = openEncoder(true, fps);
+            if (result < 0) {
+                if (settings.backend == BuiltinBackend::Nvenc) verify(result, "open NVENC (details in .core.log)");
+                char text[AV_ERROR_MAX_STRING_SIZE]{};
+                av_strerror(result, text, sizeof(text));
+                log(std::string("WARNING: NVENC is not available, using the CPU instead: ") + text + " (details in .core.log)");
+            }
+        }
+        if (!encoder) verify(openEncoder(false, fps), "open OpenH264");
+        log(std::string("Encoder: ") + encoder->codec->name + ", " + std::to_string(width) + "x" + std::to_string(height) +
+            ", " + std::to_string(settings.bitrateKbps) + " kbit/s");
         prepareFilters();
         verify(avformat_alloc_output_context2(&output, nullptr, "mpegts", nullptr), "allocate output TS");
         auto* buffer = static_cast<uint8_t*>(av_malloc(65536));
@@ -222,6 +212,45 @@ struct Pipeline {
         verify(avcodec_parameters_from_context(stream->codecpar, encoder), "copy encoder parameters");
         verify(avformat_write_header(output, nullptr), "write TS header");
         headerWritten = true;
+    }
+    // Leaves encoder null on failure.
+    int openEncoder(bool nvenc, AVRational fps) {
+        const auto* codec = avcodec_find_encoder_by_name(nvenc ? "h264_nvenc" : "libopenh264");
+        if (!codec) return AVERROR_ENCODER_NOT_FOUND;
+        encoder = avcodec_alloc_context3(codec);
+        if (!encoder) throw std::bad_alloc();
+        encoder->width = width; encoder->height = height;
+        encoder->pix_fmt = AV_PIX_FMT_YUV420P;
+        encoder->sample_aspect_ratio = pixelAspect(frame);
+        encoder->time_base = {1, 90000};
+        encoder->framerate = fps;
+        encoder->bit_rate = static_cast<int64_t>(settings.bitrateKbps) * 1000;
+        encoder->gop_size = settings.gop;
+        encoder->max_b_frames = 0;
+        encoder->color_primaries = frame->color_primaries;
+        encoder->color_trc = frame->color_trc;
+        encoder->colorspace = frame->colorspace;
+        encoder->color_range = frame->color_range;
+        if (nvenc) {
+            encoder->rc_max_rate = encoder->bit_rate * 2;
+            encoder->rc_buffer_size = static_cast<int>(std::min<int64_t>(encoder->bit_rate * 2, INT_MAX));
+            verify(av_opt_set(encoder->priv_data, "preset", "p5", 0), "set NVENC preset");
+            verify(av_opt_set(encoder->priv_data, "tune", "hq", 0), "set NVENC tuning");
+            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set NVENC profile");
+            verify(av_opt_set(encoder->priv_data, "rc", "vbr", 0), "set NVENC rate control");
+            verify(av_opt_set_int(encoder->priv_data, "spatial-aq", 1, 0), "set NVENC adaptive quantization");
+        } else {
+            encoder->profile = AV_PROFILE_H264_MAIN;
+            encoder->thread_count = threadCount();
+            // OpenH264 only runs in parallel across slices, on at most four threads. A single slice
+            // uses one core, which is too slow to encode 1440x1080 broadcasts in real time.
+            encoder->slices = std::min({threadCount(), 4, std::max(1, height / 16)});
+            verify(av_opt_set(encoder->priv_data, "rc_mode", "bitrate", 0), "set bitrate control");
+            verify(av_opt_set_int(encoder->priv_data, "allow_skip_frames", 0, 0), "disable frame skipping");
+        }
+        const int result = avcodec_open2(encoder, codec, nullptr);
+        if (result < 0) avcodec_free_context(&encoder);
+        return result;
     }
     void receiveEncoded() {
         for (;;) {

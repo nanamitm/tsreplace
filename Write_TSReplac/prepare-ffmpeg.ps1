@@ -8,6 +8,8 @@ $vcpkgPath = Join-Path $VcpkgRoot 'vcpkg.exe'
 if (!(Test-Path -LiteralPath $vcpkgPath)) { throw 'Specify -VcpkgRoot pointing to a bootstrapped vcpkg checkout.' }
 $installRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\work\vcpkg-installed'))
 $triplet = "$Architecture-windows-static"
-& $vcpkgPath install "ffmpeg[core,avcodec,avformat,avfilter,swscale,openh264]:$triplet" "--x-install-root=$installRoot"
+# nvcodec only adds headers: the NVIDIA driver DLLs are loaded at run time when NVENC is used.
+# --recurse lets an installation made without it be rebuilt.
+& $vcpkgPath install "ffmpeg[core,avcodec,avformat,avfilter,swscale,openh264,nvcodec]:$triplet" --recurse "--x-install-root=$installRoot"
 if ($LASTEXITCODE) { throw 'Static FFmpeg/OpenH264 build failed.' }
 Write-Output (Join-Path $installRoot $triplet)

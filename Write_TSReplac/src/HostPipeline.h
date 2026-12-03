@@ -315,7 +315,8 @@ private:
                 encoderQueue.clear();
                 encoderQueued = 0;
             } else if (encoding) {
-                note("Encoder: built-in static FFmpeg / OpenH264, " + std::to_string(config->builtin.bitrateKbps) + " kbit/s\r\n");
+                note(std::string("Encoder: built-in, ") + (config->builtin.backend == BuiltinBackend::Auto ? "NVENC if available, otherwise CPU" :
+                    config->builtin.backend == BuiltinBackend::Nvenc ? "NVENC" : "CPU") + "\r\n");
                 static std::atomic<unsigned long> pipeId{0};
                 replacementName = L"\\\\.\\pipe\\Write_TSReplac_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++pipeId);
                 replacement.reset(CreateNamedPipeW(replacementName.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,

@@ -91,6 +91,7 @@ SettingsValues SettingsValues::load() {
     v.host = readSetting(L"HostPath", v.host.c_str());
     v.encoder = readSetting(L"EncoderPath", L"");
     v.builtin = v.encoder.empty();
+    v.backend = readBackend();
     v.encoderOptions = readEncoderOptions();
     v.tsOptions = readSetting(L"TsreplaceOptions", L"");
     v.bitrate = readSetting(L"BuiltinBitrateKbps", v.bitrate.c_str());
@@ -135,7 +136,7 @@ void SettingsValues::save() const {
     validate();
     writeSettings({{L"DarkMode", std::to_wstring(darkMode)}, {L"HostPath", host}, {L"EncoderPath", builtin ? L"" : encoder},
         {L"EncoderOptions", encoderOptions}, {L"TsreplaceOptions", tsOptions},
-        {L"BuiltinBitrateKbps", bitrate}, {L"BuiltinGop", gop}, {L"BuiltinThreads", threads},
+        {L"BuiltinEncoder", backendNames[static_cast<int>(backend)]}, {L"BuiltinBitrateKbps", bitrate}, {L"BuiltinGop", gop}, {L"BuiltinThreads", threads},
         {L"QueueMiB", queue}, {L"StopTimeoutSec", timeout}, {L"WriteStateFile", stateFile ? L"1" : L"0"},
         {L"PassthroughNonMpeg2", passthrough ? L"1" : L"0"}});
 }
