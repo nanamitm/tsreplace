@@ -570,11 +570,12 @@ RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *i
         m_Demux.video.index = *streamIndexFound;
     }
     m_Demux.video.stream = m_Demux.format.formatCtx->streams[m_Demux.video.index];
+    const auto pixFmtName = av_get_pix_fmt_name((AVPixelFormat)m_Demux.video.stream->codecpar->format); // 不明ならnullptr
     AddMessage(RGY_LOG_INFO, _T("Opened video stream #%d (ID %d (0x%x)), %s, %dx%d (%s), stream time_base %d/%d.\n"),
         m_Demux.video.stream->index, m_Demux.video.stream->id, m_Demux.video.stream->id,
         char_to_tstring(avcodec_get_name(m_Demux.video.stream->codecpar->codec_id)).c_str(),
         m_Demux.video.stream->codecpar->width, m_Demux.video.stream->codecpar->height,
-        char_to_tstring(av_pix_fmt_desc_get((AVPixelFormat)m_Demux.video.stream->codecpar->format)->name).c_str(),
+        char_to_tstring(pixFmtName ? pixFmtName : "unknown").c_str(),
         m_Demux.video.stream->time_base.num, m_Demux.video.stream->time_base.den);
 
     //必要ならbitstream filterを初期化
