@@ -190,6 +190,7 @@ protected:
     std::unique_ptr<RGYTS_PAT> m_pat;
     RGYTS_PSI m_patPsi; // PAT抽出用領域
     std::vector<std::unique_ptr<RGYTSDemuxProgram>> m_programs;
+    std::unique_ptr<RGYTSDemuxProgram> m_retiredProgram; // PATから消えた対象サービス (次の対象が決まるまで保持する)
     RGYService *m_targetService;
     int64_t m_pcr;
 };

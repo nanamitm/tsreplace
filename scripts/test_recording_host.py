@@ -119,6 +119,36 @@ def damage(data, probability, seed=2):
     return bytes(result)
 
 
+def psi_packet(pid, table, number, version, body):
+    """One TS packet with a complete PSI section, whose continuity counter does not matter to the demuxer."""
+    length = len(body) + 9
+    section = bytes([table, 0xb0 | length >> 8, length & 255, number >> 8, number & 255, 0xc1 | version << 1, 0, 0]) + body
+    crc = 0xffffffff
+    for byte in section:
+        crc ^= byte << 24
+        for _ in range(8): crc = (crc << 1 ^ (0x04c11db7 if crc >> 31 else 0)) & 0xffffffff
+    return (bytes([0x47, 0x40 | pid >> 8, pid & 255, 0x10, 0]) + section + crc.to_bytes(4, "big")).ljust(188, b"\xff")
+
+
+def unusual_tables(data):
+    """The same TS with tables that are valid but rare, from the middle of the recording on."""
+    def pat(version, *programs):
+        return psi_packet(0, 0, 1, version, b"".join(bytes([number >> 8, number & 255, 0xe0 | pid >> 8, pid & 255]) for number, pid in programs))
+
+    packets = [data[pos:pos + 188] for pos in range(0, len(data), 188)]
+    middle, empty, moved, malformed = len(packets) // 2, [], [], []
+    for index, packet in enumerate(packets):
+        pid, late = (packet[1] & 31) << 8 | packet[2], index >= middle
+        # Other services are only removed, and the PAT only rewritten, when there is more than one.
+        empty.append((pat(1) if late else pat(0, (101, 0x1000), (102, 0x1100))) if pid == 0 else packet)
+        moved.append(pat(1, (101, 0x1200)) if late and pid == 0 else
+                     packet[:1] + bytes([packet[1] & 0xe0 | 0x12]) + packet[2:] if late and pid == 0x1000 else packet)
+        # The CRC is right, but the descriptors of the second stream would end far behind the section.
+        malformed.append(packet)
+        if index == middle: malformed.append(psi_packet(0x1000, 2, 101, 1, bytes.fromhex("e100f000" "02e100f000" "0fe101f3ff")))
+    return b"".join(empty), b"".join(moved), b"".join(malformed)
+
+
 def damaged_inputs(ffmpeg, host, runtime, sources):
     """Broken input must not end the recording: later audio and video are still saved."""
     configure(runtime)
@@ -131,8 +161,15 @@ def damaged_inputs(ffmpeg, host, runtime, sources):
          "-c:v", "mpeg2video", "-b:v", "5M", "-g", "15", "-c:a", "aac", "-b:a", "128k",
          "-mpegts_service_id", "101", "-output_ts_offset", "8.008", "-f", "mpegts", resized])
     original = sources[1].read_bytes()
+    sync = bytearray(original)
+    sync[188 * 5] = 0
+    empty, moved, malformed = unusual_tables(original)
     # Name, input, expected completion, minimum number of output video frames.
     cases = (("corrupt", damage(original, 0.005), 0, 225),
+             ("first-sync-byte", bytes(sync), 0, 235),
+             ("empty-pat", empty, 0, 240),
+             ("pmt-pid-change", moved, 0, 240),
+             ("malformed-pmt", malformed, 0, 240),
              ("heavily-corrupt", damage(original, 0.05), None, 120),
              ("timestamps-restart", original + original, 1, 235),
              ("resolution-change", original + resized.read_bytes(), 0, 475))
@@ -149,6 +186,7 @@ def damaged_inputs(ffmpeg, host, runtime, sources):
         log = Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
         assert "status=FAILED" not in log, log
         output = target.read_bytes()
+        if name == "first-sync-byte": data = original  # Only the video packets before the damage may be missing.
         for pid in (0x101, 0x102):
             assert audio_packets(data, pid) == audio_packets(output, pid), f"{name}: lost audio {pid:#x}"
         pts = video_pts(ffmpeg, target)

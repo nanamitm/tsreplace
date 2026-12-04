@@ -1844,6 +1844,10 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
             buf.push_back(0x00);
         } else if (m_removeTypeD && streamType == RGYTSStreamType::TYPE_D) {
             // 出力しない
+        } else if (pos + 5 + esInfoLength > tableLen) {
+            // 長さの値が不正で記述子がセクションに収まらないので、ここまでの内容で出力する
+            AddMessage(RGY_LOG_WARN, _T("Invalid ES info length %d in PMT (pid 0x%04x).\n"), esInfoLength, esPid);
+            break;
         } else {
             buf.insert(buf.end(), table + pos, table + pos + 5 + esInfoLength);
         }
@@ -2547,6 +2551,9 @@ RGY_ERR TSReplace::restruct() {
             auto [err, ret] = m_demuxer->parse(tspkt.get());
             if (err != RGY_ERR_NONE) {
                 return err;
+            }
+            if (service) {
+                service = m_demuxer->service(); // parseで対象サービスが切り替わると、以前のものは解放される
             }
 
             // Cutting中に出力開始点を超えたかどうかを判定する

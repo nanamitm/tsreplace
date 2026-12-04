@@ -54,7 +54,131 @@ static bool testSplit(std::vector<uint8_t> input, const std::vector<uint8_t>& ex
     return true;
 }
 
+// 先頭付近の破損で最初の同期検索に失敗しても、その先の正常なパケットから復帰する。
+static bool testInitialSync() {
+    const int unitSize = 188;
+    const auto packets = makePackets(unitSize, 200);
+    for (const size_t chunkSize : {size_t(unitSize * 8), size_t(16 * 1024), packets.size()}) {
+        for (const int broken : {0, 1, 5, 31}) {
+            auto input = packets;
+            input[unitSize * broken] = 0;
+            RGYTSPacketSplitter splitter;
+            splitter.init(nullptr);
+            size_t count = 0;
+            for (size_t pos = 0; pos < input.size(); pos += chunkSize) {
+                auto [err, split] = splitter.split(input.data() + pos, std::min(chunkSize, input.size() - pos));
+                if (err != RGY_ERR_NONE) return false;
+                for (const auto& packet : split) {
+                    if (packet->packet.size() != unitSize) return false;
+                    count++;
+                }
+            }
+            // 失われてよいのは、壊れたパケットまでの先頭部分だけ。
+            if (count < size_t(200 - broken - 1)) {
+                std::fprintf(stderr, "先頭の破損から復帰できません: 破損%d/%zu、出力%zu\n", broken, chunkSize, count);
+                return false;
+            }
+        }
+        auto junk = packets;
+        junk.insert(junk.begin(), unitSize + 12, 0);
+        if (!testSplit(junk, packets, unitSize, chunkSize)) return false;
+    }
+    return true;
+}
+
+static std::vector<uint8_t> makeSection(uint8_t tableId, int id, int version, const std::vector<uint8_t>& body) {
+    const int length = static_cast<int>(body.size()) + 9;
+    std::vector<uint8_t> section = { tableId, static_cast<uint8_t>(0xb0 | (length >> 8)), static_cast<uint8_t>(length),
+        static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id), static_cast<uint8_t>(0xc1 | (version << 1)), 0, 0 };
+    section.insert(section.end(), body.begin(), body.end());
+    const auto crc = calc_crc32(section.data(), static_cast<int>(section.size()));
+    for (int shift = 24; shift >= 0; shift -= 8) section.push_back(static_cast<uint8_t>(crc >> shift));
+    return section;
+}
+
+static RGYTSPacket makePSIPacket(int pid, int counter, const std::vector<uint8_t>& section) {
+    RGYTSPacket packet = {};
+    packet.packet = { 0x47, static_cast<uint8_t>(0x40 | (pid >> 8)), static_cast<uint8_t>(pid), static_cast<uint8_t>(0x10 | counter), 0 };
+    packet.packet.insert(packet.packet.end(), section.begin(), section.end());
+    packet.packet.resize(188, 0xff);
+    packet.header.Sync = 0x47;
+    packet.header.PayloadStartFlag = 1;
+    packet.header.PID = static_cast<uint16_t>(pid);
+    packet.header.adaptation = 1;
+    packet.header.Counter = static_cast<uint8_t>(counter);
+    packet.header.payloadSize = 184;
+    return packet;
+}
+
+static RGYTSPacket makePAT(int version, const std::vector<RGYTS_PMT_PID>& programs) {
+    std::vector<uint8_t> body;
+    for (const auto& program : programs) {
+        body.push_back(static_cast<uint8_t>(program.program_number >> 8));
+        body.push_back(static_cast<uint8_t>(program.program_number));
+        body.push_back(static_cast<uint8_t>(0xe0 | (program.pmt_pid >> 8)));
+        body.push_back(static_cast<uint8_t>(program.pmt_pid));
+    }
+    return makePSIPacket(0, version & 15, makeSection(0, 1, version, body));
+}
+
+static RGYTSPacket makePMT(int pmtPid, int service, int videoPid) {
+    return makePSIPacket(pmtPid, 0, makeSection(2, service, 0, { 0xe1, 0x01, 0xf0, 0x00,
+        0x02, static_cast<uint8_t>(0xe0 | (videoPid >> 8)), static_cast<uint8_t>(videoPid), 0xf0, 0x00 }));
+}
+
+// 対象サービスがPATから消えても、次の対象のPMTが届くまでは以前の情報で処理を続ける。
+static bool testTargetServiceChange() {
+    for (const auto& next : { RGYTS_PMT_PID{ 0x1f2, 101 }, RGYTS_PMT_PID{ 0x1f2, 102 } }) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, 101);
+        const auto parse = [&demuxer](const RGYTSPacket& packet) { return std::get<1>(demuxer.parse(&packet)).type; };
+        parse(makePAT(0, { { 0x1f0, 101 } }));
+        parse(makePMT(0x1f0, 101, 0x111));
+        if (!demuxer.service() || demuxer.service()->vid.stream.pid != 0x111) return false;
+        parse(makePAT(1, { next }));
+        auto video = makePSIPacket(0x111, 0, {});
+        if (!demuxer.service() || demuxer.service()->vid.stream.pid != 0x111 || !demuxer.isPIDTargetService(0x111)
+            || parse(video) != RGYTSPacketType::VID || parse(makePMT(0x1f0, 101, 0x111)) != RGYTSPacketType::UNKNOWN) {
+            std::fprintf(stderr, "PATの変更後に対象サービスが失われました\n");
+            return false;
+        }
+        parse(makePMT(0x1f2, next.program_number, 0x121));
+        if (!demuxer.service() || demuxer.service()->vid.stream.pid != 0x121 || demuxer.isPIDTargetService(0x111)) {
+            std::fprintf(stderr, "新しい対象サービスに切り替わりません\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+// 壊れたPATやサービスのないPATでは、直前の正常なPATを維持する。
+static bool testUnusablePAT() {
+    auto broken = makePAT(1, { { 0x1f2, 102 } });
+    broken.packet[20] ^= 0xff; // CRC
+    for (const auto& unusable : { makePAT(1, {}), makePAT(1, { { 0x10, 0 } }), broken }) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, 0);
+        demuxer.parse(&unusable);
+        if (demuxer.pat()) return false;
+        const auto valid = makePAT(0, { { 0x10, 0 }, { 0x1f0, 101 } });
+        const auto pmt = makePMT(0x1f0, 101, 0x111);
+        demuxer.parse(&valid);
+        demuxer.parse(&pmt);
+        demuxer.parse(&unusable);
+        const auto selected = demuxer.selectServiceID();
+        if (!demuxer.pat() || demuxer.pat()->pmt.size() != 2 || !selected || selected->program_number != 101
+            || !demuxer.isPIDTargetService(0x111)) {
+            std::fprintf(stderr, "使用できないPATで直前のPATが失われました\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!testUnusablePAT()) return 1;
+    if (!testTargetServiceChange()) return 1;
+    if (!testInitialSync()) return 1;
     for (const int unitSize : {188, 192, 204}) {
         const auto packets = makePackets(unitSize, 80);
         for (const size_t chunkSize : {size_t(1), size_t(187), size_t(1024), packets.size()}) {
