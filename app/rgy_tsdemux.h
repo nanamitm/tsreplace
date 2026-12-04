@@ -155,7 +155,7 @@ protected:
     int64_t parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet);
     int64_t packetPTS(const uint8_t *packet);
     int64_t parsePESPTS(const uint8_t *ptr);
-    RGYTSPESHeader parsePESHeader(const std::vector<uint8_t>& pkt);
+    RGYTSPESHeader parsePESHeader(const RGYTSPacket& pkt);
 
     void AddMessage(RGYLogLevel log_level, const tstring &str) {
         if (m_log == nullptr || log_level < m_log->getLogLevel(RGY_LOGT_IN)) {

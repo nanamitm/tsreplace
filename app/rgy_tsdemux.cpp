@@ -475,34 +475,24 @@ int64_t RGYTSDemuxer::parsePESPTS(const uint8_t *ptr) {
     return pts;
 }
 
-RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const std::vector<uint8_t>& pkt) {
+RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const RGYTSPacket& pkt) {
     // https://www.jushin-s.co.jp/michi/download/97_t43.pdf
     // https://dvd.sourceforge.net/dvdinfo/pes-hdr.html
     RGYTSPESHeader pes = { 0 };
     pes.pts = TIMESTAMP_INVALID_VALUE;
     pes.dts = TIMESTAMP_INVALID_VALUE;
-    static uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
-    const uint8_t *const pkt_fin = pkt.data() + pkt.size();
-    const uint8_t *pes_header = nullptr;
-    // start codeの3byteがパケット内に収まる範囲まで探索する (i < pkt.size() では最大2byte範囲外を読んでしまう)
-    for (int i = 4; i + (int)sizeof(PES_START_CODE) <= (int)pkt.size(); i++) {
-        if (memcmp(pkt.data() + i, PES_START_CODE, sizeof(PES_START_CODE)) == 0) {
-            pes_header = pkt.data() + i;
-            break;
-        }
-    }
-    if (!pes_header) {
-        return pes;
-    }
-    // 以降、pes_headerがパケット末尾付近で見つかった場合に範囲外参照しないよう、都度残りサイズを確認する
-    const uint8_t *ptr = pes_header;
-    if (pkt_fin - ptr < PES_START_SIZE) {
-        return pes;
-    }
+    static constexpr uint8_t PES_START_CODE[] = { 0x00, 0x00, 0x01 };
+    const auto& header = pkt.header;
+    if (!header.PayloadStartFlag || (header.adaptation & 1) == 0 || header.payloadSize < PES_START_SIZE
+        || header.payloadSize > 184 || pkt.datasize() < 188) return pes;
+    // The PES starts at the payload, after adaptation data. Do not include framing bytes after the TS packet.
+    const uint8_t *const pkt_fin = pkt.data() + 188;
+    const uint8_t *ptr = pkt_fin - header.payloadSize;
+    if (memcmp(ptr, PES_START_CODE, sizeof(PES_START_CODE)) != 0) return pes;
     pes.stream_id = ptr[3];
     pes.pes_len = read16(ptr + 4);
     if (pkt_fin - ptr >= PES_HEADER_SIZE && rgyPESStreamHasOptionalHeader((uint8_t)pes.stream_id) && (ptr[6] & 0xC0) == (0x80)) {
-        pes.scramble                  = (ptr[6] & 0x30) >> 8;
+        pes.scramble                  = (ptr[6] & 0x30) >> 4;
         pes.priority                  = (ptr[6] & 0x08) != 0;
         pes.data_align                = (ptr[6] & 0x04) != 0;
         pes.copyright                 = (ptr[6] & 0x02) != 0;
@@ -516,33 +506,31 @@ RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const std::vector<uint8_t>& pkt) {
         pes.crc_flag                  = (ptr[7] & 0x02) != 0;
         pes.ext_flag                  = (ptr[7] & 0x01) != 0;
         pes.pes_header_len            =  ptr[8];
-        ptr += 9;
+        ptr += PES_HEADER_SIZE;
+        const auto headerEnd = ptr + std::min<ptrdiff_t>(pes.pes_header_len, pkt_fin - ptr);
+        const int timestampBytes = pes.pts_flag ? (pes.dts_flag ? 10 : 5) : 0;
+        if ((!pes.pts_flag && pes.dts_flag) || headerEnd - ptr < timestampBytes) return pes;
+        const auto validTimestamp = [](const uint8_t *field, int prefix) {
+            return (field[0] >> 4) == prefix && (field[0] & field[2] & field[4] & 1);
+        };
+        if (pes.pts_flag && (!validTimestamp(ptr, pes.dts_flag ? 3 : 2)
+            || (pes.dts_flag && !validTimestamp(ptr + 5, 1)))) return pes;
         if (pes.pts_flag) {
-            if (pkt_fin - ptr < 5) { // PTSがパケット内に収まっていない
-                return pes;
-            }
             pes.pts = parsePESPTS(ptr);
             ptr += 5;
         }
         if (pes.dts_flag) {
-            if (pkt_fin - ptr < 5) { // DTSがパケット内に収まっていない
-                return pes;
-            }
             pes.dts = parsePESPTS(ptr);
             ptr += 5;
         } else {
             pes.dts = pes.pts;
         }
-        if (pes.ext_flag) {
-            if (pkt_fin - ptr < 1) {
-                return pes;
-            }
+        if (pes.ext_flag && ptr < headerEnd) {
             auto pes_ext = *ptr++;
             int skip = (pes_ext >> 4) & 0x0B;
             skip += skip & 0x09;
-            ptr += skip;
-            if ((pes_ext & 0x41) == 0x01 &&
-                (ptr + 2) <= (std::min)(pes_header + pes.pes_header_len + PES_HEADER_SIZE, pkt_fin)) {
+            if ((pes_ext & 0x41) == 0x01 && headerEnd - ptr >= skip + 2) {
+                ptr += skip;
                 /* PES extension 2 */
                 if ((ptr[0] & 0x7f) > 0 && (ptr[1] & 0x80) == 0) {
                     pes.extended_stream_id = ptr[1];
@@ -797,7 +785,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         if (packetHeader.PID == service->service.vid.stream.pid) {
             result.type = RGYTSPacketType::VID;
             if (packetHeader.PayloadStartFlag) {
-                auto pes = parsePESHeader(pkt->packet);
+                auto pes = parsePESHeader(*pkt);
                 AddMessage(RGY_LOG_TRACE, _T("  pid vid  0x%04x, %s, %4d, %lld, %lld\n"),
                     service->service.vid.stream.pid, packetHeader.adapt.random_access ? _T("K") : _T("_"), packetHeader.payloadSize, pes.pts, pes.dts);
                 result.pts = pes.pts;
@@ -805,28 +793,28 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
             }
         } else if (packetHeader.PID == service->service.aud0.stream.pid) {
             if (packetHeader.PayloadStartFlag) {
-                auto pes = parsePESHeader(pkt->packet);
+                auto pes = parsePESHeader(*pkt);
                 AddMessage(RGY_LOG_TRACE, _T("  pid aud0 0x%04x, %lld\n"), service->service.vid.stream.pid, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
         } else if (m_parsePESTimestampAllStreams && packetHeader.PID == service->service.aud1.stream.pid) {
             if (packetHeader.PayloadStartFlag) {
-                auto pes = parsePESHeader(pkt->packet);
+                auto pes = parsePESHeader(*pkt);
                 AddMessage(RGY_LOG_TRACE, _T("  pid aud1 0x%04x, %lld\n"), packetHeader.PID, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
         } else if (packetHeader.PID == service->service.cap.stream.pid) {
             if (packetHeader.PayloadStartFlag) {
-                auto pes = parsePESHeader(pkt->packet);
+                auto pes = parsePESHeader(*pkt);
                 AddMessage(RGY_LOG_TRACE, _T("  pid cap  0x%04x, %lld\n"), service->service.vid.stream.pid, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
         } else if (m_parsePESTimestampAllStreams && packetHeader.PID == service->service.pidSuperimpose) {
             if (packetHeader.PayloadStartFlag) {
-                auto pes = parsePESHeader(pkt->packet);
+                auto pes = parsePESHeader(*pkt);
                 AddMessage(RGY_LOG_TRACE, _T("  pid superimpose 0x%04x, %lld\n"), packetHeader.PID, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;

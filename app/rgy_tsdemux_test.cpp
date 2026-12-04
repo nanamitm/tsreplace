@@ -272,7 +272,35 @@ static bool testMultiSectionPAT() {
     return true;
 }
 
+static bool testPESPayloadStart() {
+    RGYTSDemuxer demuxer;
+    demuxer.init(nullptr, 101);
+    const auto pat = makePAT(0, {{0x1f0, 101}});
+    const auto pmt = makePMT(0x1f0, 101, 0x111);
+    demuxer.parse(&pat);
+    demuxer.parse(&pmt);
+    RGYTSPacketSplitter splitter;
+    splitter.init(nullptr);
+    auto ts = makePackets(188, 1);
+    const uint8_t header[] = {0x47, 0x41, 0x11, 0x30, 20, 2, 14};
+    const uint8_t pes[] = {0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1};
+    std::copy(std::begin(header), std::end(header), ts.begin());
+    std::copy(std::begin(pes), std::end(pes), ts.begin() + 7); // private adaptation data
+    std::copy(std::begin(pes), std::end(pes), ts.begin() + 25);
+    ts[25 + 12] = 1; // the real PTS is 128, the private data encodes zero
+    for (const auto expected : {int64_t(128), TIMESTAMP_INVALID_VALUE, TIMESTAMP_INVALID_VALUE}) {
+        auto [err, packets] = splitter.split(ts.data(), ts.size());
+        if (err != RGY_ERR_NONE || packets.size() != 1) return false;
+        const auto result = demuxer.parse(packets[0].get());
+        if (std::get<1>(result).pts != expected) return false;
+        if (expected == 128) ts[25 + 8] = 4; // PTS does not fit inside the optional header
+        else { ts[25 + 8] = 5; ts[25] = 0xff; } // no start code at the payload boundary
+    }
+    return true;
+}
+
 int main() {
+    if (!testPESPayloadStart()) { std::fprintf(stderr, "Invalid PES timestamp selection\n"); return 1; }
     if (!testMultiSectionPAT()) { std::fprintf(stderr, "Multi-section PAT selection failed\n"); return 1; }
     if (!testMalformedPMT()) { std::fprintf(stderr, "Malformed PMT replaced valid state\n"); return 1; }
     if (!testPMTProgramNumber()) { std::fprintf(stderr, "PMT service mismatch\n"); return 1; }
