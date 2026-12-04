@@ -33,8 +33,10 @@
 #include <csignal>
 #include <unistd.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <atomic>
+#include <mutex>
 #include "rgy_pipe.h"
 #include "rgy_tchar.h"
 
@@ -42,6 +44,11 @@ namespace {
 // シグナルハンドラから参照するため、ロックを使わない固定長の表で管理する。
 std::atomic<pid_t> g_encoderGroups[64];
 static_assert(std::atomic<pid_t>::is_always_lock_free, "signal handlers need lock-free atomics");
+// rgy_pipe_signal_process_groups()の呼び出し後は、プロセスが終了するため新しいエンコーダを起動しない。
+std::atomic<bool> g_encoderGroupsClosed(false);
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handlers need lock-free atomics");
+// 起動確認を待つ子を一度に1つに限り、別の子が確認用ソケットを引き継いでEOFを遅らせることを防ぐ。
+std::mutex g_launchMutex;
 
 bool registerEncoderGroup(pid_t group) {
     for (auto& slot : g_encoderGroups) {
@@ -60,6 +67,9 @@ void unregisterEncoderGroup(pid_t group) {
 } // namespace
 
 void rgy_pipe_signal_process_groups(int sig) {
+    // 起動中の親は、登録後にこのフラグを確認する。フラグを立ててから表を走査するので、
+    // 走査に間に合わなかった登録は、親が起動を取りやめる。
+    g_encoderGroupsClosed.store(true);
     for (auto& slot : g_encoderGroups) {
         const pid_t group = slot.load();
         if (group > 0) kill(-group, sig);
@@ -127,14 +137,32 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
         signal(SIGPIPE, SIG_IGN); // 子プロセスが先に終了した場合は、書き込みエラーとして扱う
     }
 
+    // 子は自身のプロセスグループを作った後、親が終了時の回収対象に登録し終えるまでexecしない。
+    // 親が先に終了した場合は確認用ソケットがEOFになり、エンコーダを起動せずに終了する。
+    // SIGPIPEを避けるため、パイプではなくソケットをMSG_NOSIGNALで使う。
+    std::lock_guard<std::mutex> launchLock(g_launchMutex);
+    if (g_encoderGroupsClosed.load()) {
+        return 1;
+    }
+    int launch[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, launch) != 0) {
+        return 1;
+    }
     m_phandle = fork();
     if (m_phandle < 0) {
+        ::close(launch[0]);
+        ::close(launch[1]);
         return 1;
     }
 
     if (m_phandle == 0) {
         //子プロセス
         if (setpgid(0, 0) != 0) _exit(127);
+        ::close(launch[1]);
+        char confirmed = 0;
+        ssize_t received = 0;
+        while ((received = read(launch[0], &confirmed, 1)) < 0 && errno == EINTR) {}
+        if (received != 1) _exit(127);
         signal(SIGPIPE, SIG_DFL); // 無視する設定はexec後も引き継がれるので、元に戻す
         if (m_pipe.stdIn.mode) {
             ::close(m_pipe.stdIn.h_write);
@@ -152,10 +180,31 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
         _exit(127); // 親プロセスから複製されたstdioバッファを出力しない
     }
     //親プロセス
-    // 子がsetpgidする前のシグナルは、まだ同じプロセスグループにいる子にも届くため、ここで登録すれば取りこぼさない。
+    ::close(launch[0]);
     m_groupRegistered = registerEncoderGroup(m_phandle);
-    // execとの競合時(EACCES)には、子側で既にプロセスグループを作成済み。
+    // 子はexec前に確認を待つので、ここでプロセスグループが確実に作られる。
     setpgid(m_phandle, m_phandle);
+    // 登録が終了時の走査に間に合わなかった場合は、フラグが立っているので起動を取りやめる。
+    bool launched = m_groupRegistered && !g_encoderGroupsClosed.load();
+    if (launched) {
+        const char confirmed = 1;
+        ssize_t sent = 0;
+        while ((sent = send(launch[1], &confirmed, 1, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+        launched = sent == 1;
+    }
+    ::close(launch[1]);
+    if (!launched) {
+        // 確認を受け取れなかった子は、execせずに終了する。
+        int status = 0;
+        while (waitpid(m_phandle, &status, 0) < 0 && errno == EINTR) {}
+        m_exited = true;
+        m_exitStatus = status;
+        if (m_groupRegistered) {
+            unregisterEncoderGroup(m_phandle);
+            m_groupRegistered = false;
+        }
+        return 1;
+    }
     if (m_pipe.stdIn.mode) {
         ::close(m_pipe.stdIn.h_read);
         m_pipe.stdIn.h_read = 0;
