@@ -2407,6 +2407,12 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to resolve cut list ranges: %s\n"), m_cut.loadError().c_str());
             return err;
         }
+        const auto outputStart = trimHead() ? m_startTimestampSrc : m_vidFirstFramePTS;
+        if (tailTrimPTS() != TIMESTAMP_INVALID_VALUE && diffTimestampTsAMinusB(tailTrimPTS(), outputStart) <= 0) {
+            AddMessage(RGY_LOG_ERROR, _T("Tail trim %lld in the cut list must be after the output start point %lld.\n"),
+                (long long)tailTrimPTS(), (long long)outputStart);
+            return RGY_ERR_INVALID_PARAM;
+        }
         AddMessage(RGY_LOG_INFO, _T("Loaded %d cut ranges, total cut: %.3f sec\n"),
             (int)m_cut.absoluteRanges().size(), m_cut.totalRemoved() / (double)TS_TIMEBASE);
         AddMessage(RGY_LOG_INFO, _T("  Cut resolve  PTS: %11lld (first-frame)\n"), (long long)m_vidFirstFramePTS);
@@ -2641,6 +2647,10 @@ RGY_ERR TSReplace::restruct() {
             auto err = readTS(tsPackets);
             if (err != RGY_ERR_NONE) {
                 if (err == RGY_ERR_MORE_DATA) {
+                    if (outputState == TSROutputState::Cutting && headTrimPTS() != TIMESTAMP_INVALID_VALUE) {
+                        AddMessage(RGY_LOG_ERROR, _T("Head trim %lld in the cut list is after the end of the input.\n"), (long long)headTrimPTS());
+                        return RGY_ERR_INVALID_PARAM;
+                    }
                     if (auto flushErr = flushHeldADTSPES(tailTrimPTS() != TIMESTAMP_INVALID_VALUE); flushErr != RGY_ERR_NONE) {
                         return flushErr;
                     }
