@@ -3030,7 +3030,6 @@ static void show_help() {
         _T("   --replace-delay <int>        cut packets until (first timestamp + delay)\n")
         _T("   --end-at-replace-eof [<int>] stop output around replace EOF (+margin ms)\n")
         _T("   --cut-list <filename>        set cm cut list file\n")
-
         _T("   --(no-)add-aud               auto insert aud unit\n")
         _T("   --(no-)add-headers           auto insert headers\n")
         _T("   --startup-preroll <int>      MPEG-2/H.264/HEVC startup lead-in in ms (default 0)\n")
@@ -3247,7 +3246,7 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         if (int value = get_value_from_chr(list_startpoint, strInput[i]); value != PARSE_ERROR_FLAG) {
             prm.startpoint = (TSRReplaceStartPoint)value;
         } else {
-            _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
+            _ftprintf(stderr, _T("Unknown value for --%s: \"%s\"\n"), option_name, strInput[i]);
             return 1;
         }
         return 0;
@@ -3353,11 +3352,14 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         prm.logfile = strInput[i];
         return 0;
     }
+    if (IS_OPTION("debug-cmd-parser")) { // 最初に読み取り済み
+        return 0;
+    }
     if (IS_OPTION("log-level")) { // 最初に読み取り済み
         i++;
         return 0;
     }
-    _ftprintf(stderr, _T("Unknown option: \"%s\""), option_name);
+    _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), option_name);
     return 1;
 }
 
@@ -3412,6 +3414,9 @@ int _tmain(const int argc, const TCHAR **argv) {
 
     bool debug_cmd_parser = false;
     for (int i = 1; i < argc; i++) {
+        if (tstring(strInput[i]) == _T("--encoder") || tstring(strInput[i]) == _T("-e")) { // --encoder以降はエンコーダのオプション
+            break;
+        }
         if (tstring(strInput[i]) == _T("--debug-cmd-parser")) {
             debug_cmd_parser = true;
             break;
@@ -3439,14 +3444,14 @@ int _tmain(const int argc, const TCHAR **argv) {
                 option_name = &strInput[i][2];
             } else if (strInput[i][2] == _T('\0')) {
                 if (nullptr == (option_name = cmd_short_opt_to_long(strInput[i][1]))) {
-                    _ftprintf(stderr, _T("Unknown option: \"%s\""), strInput[i]);
+                    _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), strInput[i]);
                     return 1;
                 }
             }
         }
 
         if (option_name == nullptr) {
-            _ftprintf(stderr, _T("Unknown option: \"%s\""), strInput[i]);
+            _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), strInput[i]);
             return 1;
         }
         if (debug_cmd_parser) {
