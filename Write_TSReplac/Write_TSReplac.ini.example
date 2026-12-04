@@ -1,0 +1,23 @@
+; Copy as Write_TSReplac.ini beside the DLL. Relative paths use the DLL directory.
+[SET]
+HostPath=TSReplacHost.exe
+TsreplaceOptions=
+; Empty / missing EncoderPath uses the Host built-in static FFmpeg encoder.
+EncoderPath=
+EncoderOptions=
+; Built-in encoder: auto = NVENC, AMF or OpenH264, whichever is available first (default),
+; nvenc = NVIDIA GPU only, amf = AMD GPU only, cpu = OpenH264.
+BuiltinEncoder=auto
+BuiltinBitrateKbps=4000
+BuiltinGop=60
+BuiltinThreads=0
+; 1 = store video other than MPEG-2 (H.264/HEVC) without re-encoding it (default), 0 = always re-encode.
+PassthroughNonMpeg2=1
+; 1 = keep data broadcasting (stream type 0x0D, default), 0 = remove it to save space.
+SaveDataBroadcast=1
+QueueMiB=64
+StopTimeoutSec=60
+; Optional state file for --wait. Disabled by default.
+WriteStateFile=0
+; GUI appearance: 0=light, 1=dark, 2=follow Windows (default).
+DarkMode=2

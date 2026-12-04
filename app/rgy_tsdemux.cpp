@@ -106,7 +106,8 @@ RGYTSDemuxResult::RGYTSDemuxResult() :
 RGYTSDemuxProgram::RGYTSDemuxProgram() :
     pmt_pid(),
     service(),
-    pmtPsi() {
+    pmtPsi(),
+    lastValidPmt() {
 
 }
 
@@ -375,6 +376,7 @@ void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, 
         AddMessage(RGY_LOG_DEBUG, _T("PMT section length %d, version_number %d\n"), program->pmtPsi.section_length, program->pmtPsi.version_number);
         if (program->pmtPsi.version_number && program->pmtPsi.table_id == 2 && program->pmtPsi.current_next_indicator) {
             parsePMT(program);
+            program->lastValidPmt = std::make_unique<RGYTS_PSI>(program->pmtPsi);
         }
     }
 }
@@ -622,8 +624,11 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
 
     // PAT
     if (packetHeader.PID == 0x00) {
-        m_pat = parsePAT(pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
-        checkPMTList();
+        // 受信エラー等でPATが壊れている場合や、セクションが未完成の場合は、直前の正常なPATを使い続ける
+        if (auto pat = parsePAT(pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter); pat) {
+            m_pat = std::move(pat);
+            checkPMTList();
+        }
         result.type = RGYTSPacketType::PAT;
         return { RGY_ERR_NONE, std::move(result) };
     }
@@ -646,12 +651,14 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
             }
             parsePMT(program, pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
             result.type = RGYTSPacketType::PMT;
-            result.psi = std::make_unique<RGYTS_PSI>(program->pmtPsi);
+            if (program->lastValidPmt) {
+                result.psi = std::make_unique<RGYTS_PSI>(*program->lastValidPmt);
+            }
             result.programNumber = program->pmt_pid.program_number;
 
             // 対象のserviceであるかを確認する
             auto pmt_pid = selectServiceID();
-            if (pmt_pid && pmt_pid->pmt_pid == program->pmt_pid.pmt_pid) {
+            if (program->lastValidPmt && pmt_pid && pmt_pid->pmt_pid == program->pmt_pid.pmt_pid) {
                 m_targetService = &program->service;
             }
             return { RGY_ERR_NONE, std::move(result) };

@@ -38,6 +38,7 @@
 #include "rgy_bitstream.h"
 #include "rgy_filesystem.h"
 #include "tsreplace.h"
+#include "tsreplace_cli.h"
 #include "rgy_ts_preroll.h"
 
 static const TCHAR *serviceNum[] = {_T(""), _T("1st"), _T("2nd"), _T("3rd"), _T("4th"), _T("5th"), _T("6th"), _T("7th"), _T("8th"), _T("9th")};
@@ -177,6 +178,7 @@ TSRReplaceParams::TSRReplaceParams() :
     startpoint(TSRReplaceStartPoint::KeyframPts),
     replaceDelay(0),
     endAtReplaceEOF(false),
+    drainReplaceEOF(false),
     eofCutDelayMs(100),
     addAud(true),
     addHeaders(true),
@@ -185,7 +187,8 @@ TSRReplaceParams::TSRReplaceParams() :
     removeTypeDExplicitlyDisabled(false),
     removeNonTargetService(true),
     selectService(0),
-    copyFileTs(false) {
+    copyFileTs(false),
+    passthroughVideo(false) {
 }
 
 
@@ -1022,6 +1025,8 @@ TSReplace::TSReplace() :
     m_pcrPIDReplace(0),
     m_vidDTSOutMax(TIMESTAMP_INVALID_VALUE),
     m_vidDTSOut(TIMESTAMP_INVALID_VALUE),
+    m_vidDTSSrcLast(TIMESTAMP_INVALID_VALUE),
+    m_vidDTSSrcPending(TIMESTAMP_INVALID_VALUE),
     m_vidFirstFramePTS(TIMESTAMP_INVALID_VALUE),
     m_vidFirstKeyPTS(TIMESTAMP_INVALID_VALUE),
     m_startPoint(TSRReplaceStartPoint::KeyframPts),
@@ -1038,6 +1043,7 @@ TSReplace::TSReplace() :
     m_addHeaders(true),
     m_removeTypeD(false),
     m_removeNonTargetService(true),
+    m_passthroughVideo(false),
     m_selectService(0),
     m_copyFileTs(false),
     m_cut(),
@@ -1053,6 +1059,7 @@ TSReplace::TSReplace() :
     m_replaceFirstPTS(TIMESTAMP_INVALID_VALUE),
     m_startTimestampSrc(TIMESTAMP_INVALID_VALUE),
     m_endAtReplaceEOF(false),
+    m_drainReplaceEOF(false),
     m_eofCutDelayMs(100),
     m_endTimestampOut(TIMESTAMP_INVALID_VALUE),
     m_lastReplaceVidPTSOut(TIMESTAMP_INVALID_VALUE) {
@@ -1149,6 +1156,8 @@ RGY_ERR TSReplace::close() {
 }
 
 RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prms) {
+    m_fpTSIn.reset(prms.inputStream);
+    m_fpTSOut.reset(prms.outputStream);
     m_log = log;
     m_fileTS = prms.input;
     m_fileOut = prms.output;
@@ -1162,6 +1171,15 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     m_selectService = prms.selectService;
     m_removeNonTargetService = prms.removeNonTargetService;
     m_copyFileTs = prms.copyFileTs;
+    m_passthroughVideo = prms.passthroughVideo;
+    if (m_passthroughVideo) {
+        if (!prms.replacefile.empty() || !prms.encoderPath.empty() || !prms.cutList.empty() || prms.replaceDelay != 0 || prms.endAtReplaceEOF) {
+            AddMessage(RGY_LOG_ERROR, _T("Video passthrough cannot be used with video replacement, cut list or replace delay.\n"));
+            return RGY_ERR_INVALID_PARAM;
+        }
+        m_startupPrerollMs = 0;  // コーデックが変わらないので準備区間は不要
+        m_preAnalysisFin = true; // 置換の起点を求めないので、事前解析用のキューを作らない
+    }
 
     m_replaceFirstPTS = TIMESTAMP_INVALID_VALUE;
     if (!prms.cutList.empty()) {
@@ -1201,13 +1219,16 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
 
     // 置換映像EOF終了関連
     m_endAtReplaceEOF    = prms.endAtReplaceEOF;
+    m_drainReplaceEOF    = prms.drainReplaceEOF;
     m_eofCutDelayMs      = prms.eofCutDelayMs;
     m_endTimestampOut      = TIMESTAMP_INVALID_VALUE;
     m_lastReplaceVidPTSOut = TIMESTAMP_INVALID_VALUE;
 
     AddMessage(RGY_LOG_INFO, _T("Output  file: \"%s\".\n"), prms.output.c_str());
     AddMessage(RGY_LOG_INFO, _T("Input   file: \"%s\".\n"), prms.input.c_str());
-    if (prms.replacefile.length() > 0) {
+    if (m_passthroughVideo) {
+        AddMessage(RGY_LOG_INFO, _T("Video       : passthrough.\n"));
+    } else if (prms.replacefile.length() > 0) {
         AddMessage(RGY_LOG_INFO, _T("Replace file: \"%s\"%s.\n"), prms.replacefile.c_str(), (prms.replacefileformat.length() > 0) ? strsprintf(_T(" (%s)"), prms.replacefileformat.c_str()).c_str() : _T(""));
     } else {
         AddMessage(RGY_LOG_INFO, _T("Encoder     : \"%s\"\n"), prms.encoderPath.c_str());
@@ -1238,7 +1259,9 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     AddMessage(RGY_LOG_INFO, _T("Copy File Timestamp: %s.\n"), m_copyFileTs ? _T("on") : _T("off"));
     AddMessage(RGY_LOG_INFO, _T("Preroll: %d ms.\n"), m_startupPrerollMs);
 
-    if (_tcscmp(m_fileTS.c_str(), _T("-")) != 0) {
+    if (prms.inputStream) {
+        m_fileTSBufSize = 64 * 1024;
+    } else if (_tcscmp(m_fileTS.c_str(), _T("-")) != 0) {
         AddMessage(RGY_LOG_DEBUG, _T("Open input file \"%s\".\n"), m_fileTS.c_str());
         FILE *fptmp = nullptr;
         if (_tfopen_s(&fptmp, m_fileTS.c_str(), _T("rb")) == 0 && fptmp != nullptr) {
@@ -1259,7 +1282,9 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
 #endif //#if defined(_WIN32) || defined(_WIN64)
     }
 
-    if (_tcscmp(m_fileOut.c_str(), _T("-")) != 0) {
+    if (prms.outputStream) {
+        m_outputIsPipe = true;
+    } else if (_tcscmp(m_fileOut.c_str(), _T("-")) != 0) {
         AddMessage(RGY_LOG_DEBUG, _T("Open output file \"%s\".\n"), m_fileOut.c_str());
         FILE *fptmp = nullptr;
         if (_tfopen_s(&fptmp, m_fileOut.c_str(), _T("wb")) == 0 && fptmp != nullptr) {
@@ -1774,7 +1799,7 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
 RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
     // 参考: https://txqz.net/memo/2012-0916-1729.html
     const auto psi = result.psi.get();
-    if (psi->section_length < 9) {
+    if (!psi || psi->section_length < 9) {
         return RGY_ERR_INVALID_BINARY;
     }
     const uint8_t *const table = psi->data;
@@ -1785,6 +1810,10 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
     }
 
     //const uint8_t video_encode_format = getvideoDecCtrlEncodeFormat(m_videoReplace->getVidCodecPar()->height);
+
+    // 置換対象の映像のPID。入力がMPEG-2でなくても、置換後のコーデックをPMTに反映する必要がある
+    const auto targetService = m_demuxer->service();
+    const int vidPID = m_passthroughVideo ? 0 : (targetService ? targetService->vid.stream.pid : m_vidPIDReplace);
 
     // Create PMT
     std::vector<uint8_t> buf(1, 0);
@@ -1801,7 +1830,10 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
         const int esPid = ((table[pos + 1] & 0x1f) << 8) | table[pos + 2];
         const int esInfoLength = ((table[pos + 3] & 0x03) << 8) | table[pos + 4];
         
-        if (streamType == RGYTSStreamType::H262_VIDEO) {
+        const bool isVideo = streamType == RGYTSStreamType::H262_VIDEO
+            || streamType == RGYTSStreamType::H264_VIDEO
+            || streamType == RGYTSStreamType::H265_VIDEO;
+        if (isVideo && vidPID > 0 && esPid == vidPID) {
             buf.push_back((uint8_t)m_videoReplace->getVideoStreamType());     // stream typeの上書き
             buf.push_back((uint8_t)((m_vidPIDReplace & 0x1fff) >> 8) | (table[pos + 1] & 0xE0)); // PIDの上書き
             buf.push_back((uint8_t) (m_vidPIDReplace & 0x00ff));                                 // PIDの上書き
@@ -2029,6 +2061,25 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
     return RGY_ERR_NONE;
 }
 
+// 壊れたPESヘッダのDTSを1つ採用するだけで、置換映像の出力時計が大きく飛んで戻らなくなる。
+// 1秒を超える変化は、次のフレームが続きの時刻であることを確認してから採用する。
+bool TSReplace::acceptVideoDTS(const int64_t dts) {
+    if (dts == TIMESTAMP_INVALID_VALUE) {
+        return false;
+    }
+    if (m_vidDTSSrcLast != TIMESTAMP_INVALID_VALUE
+        && std::abs(diffTimestampTsAMinusB(dts, m_vidDTSSrcLast)) > TS_TIMEBASE) {
+        const auto pendingDiff = diffTimestampTsAMinusB(dts, m_vidDTSSrcPending); // 確認待ちがなければ0
+        if (pendingDiff <= 0 || pendingDiff > 10 * TS_TIMEBASE) {
+            m_vidDTSSrcPending = dts;
+            return false;
+        }
+    }
+    m_vidDTSSrcLast = dts;
+    m_vidDTSSrcPending = TIMESTAMP_INVALID_VALUE;
+    return true;
+}
+
 int64_t TSReplace::getOrigPtsOffset() {
     if (m_vidDTSOut < m_vidDTSOutMax) {
         if (m_vidDTSOutMax - m_vidDTSOut > WRAP_AROUND_CHECK_VALUE) {
@@ -2149,6 +2200,13 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     if (std::count_if(pat->pmt.begin(), pat->pmt.end(), [](const auto& p) { return p.program_number > 0; }) == 1) {
         m_removeNonTargetService = false;
         AddMessage(RGY_LOG_DEBUG, _T("Only 1 service exist, remove non target service = false.\n"));
+    }
+
+    if (m_passthroughVideo) {
+        AddMessage(RGY_LOG_INFO, _T("Target service ID %d, keep vid pid: 0x%04x (%d).\n"), service->programNumber, service->vid.stream.pid, service->vid.stream.pid);
+        m_demuxer->resetPCR();
+        m_demuxer->resetPSICache();
+        return RGY_ERR_NONE;
     }
 
     m_vidPIDReplace = service->vid.stream.pid;
@@ -2447,6 +2505,19 @@ RGY_ERR TSReplace::restruct() {
                     if (auto flushErr = flushHeldADTSPES(tailTrimPTS() != TIMESTAMP_INVALID_VALUE); flushErr != RGY_ERR_NONE) {
                         return flushErr;
                     }
+                    // An internal encoder consumes exactly this input. At natural
+                    // input EOF there may still be reordered/delayed video packets
+                    // beyond the last source DTS. Drain them before close() drops
+                    // the replacement reader. Explicit cut timelines keep their
+                    // existing output boundaries.
+                    if ((m_encoder || m_drainReplaceEOF) && !cutMode() && m_vidFirstTimestampOut != TIMESTAMP_INVALID_VALUE) {
+                        for (;;) {
+                            auto [videoErr, packet] = m_videoReplace->getFrontPktAndPop();
+                            if (videoErr == RGY_ERR_MORE_DATA) break;
+                            if (videoErr != RGY_ERR_NONE) return videoErr;
+                            if (auto writeErr = writeReplacedVideo(packet.get()); writeErr != RGY_ERR_NONE) return writeErr;
+                        }
+                    }
                 }
                 return err;
             }
@@ -2598,7 +2669,9 @@ RGY_ERR TSReplace::restruct() {
                                 service->pidPcr);
                             warnedADTSAudioPCR = true;
                         }
-                        if (tspkt->header.PayloadStartFlag) {
+                        if (m_passthroughVideo && !m_removeTypeD) {
+                            writePacket(tspkt.get()); // 内容を変えないので、そのまま出力する
+                        } else if (tspkt->header.PayloadStartFlag) {
                             writeReplacedPMT(ret);
                         }
                         break;
@@ -2638,12 +2711,18 @@ RGY_ERR TSReplace::restruct() {
                         break;
                     }
                     case RGYTSPacketType::VID:
+                        if (m_passthroughVideo) {
+                            writePacket(tspkt.get());
+                            break;
+                        }
                         // PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成する
                         if (m_pcrPIDReplace && ret.pcr != TIMESTAMP_INVALID_VALUE && !isCutTimestamp(ret.pcr)) {
                             writeReplacedPCR(mapToOutput(ret.pcr));
                         }
                         if (tspkt->header.PayloadStartFlag) {
-                            m_vidDTSOut = mapToOutput(ret.dts);
+                            if (acceptVideoDTS(ret.dts)) {
+                                m_vidDTSOut = mapToOutput(ret.dts);
+                            }
                             if (m_vidFirstFramePTS == TIMESTAMP_INVALID_VALUE) {
                                 m_vidFirstFramePTS = ret.pts;
                                 //AddMessage(RGY_LOG_INFO, _T("First Video PTS:     %11lld\n"), m_vidFirstFramePTS);
@@ -2808,6 +2887,7 @@ static void show_help() {
         _T("   --(no-)remove-typed          remove type-d packets\n")
         _T("\n")
         _T("   --replace-format <string>    set replace file format\n")
+        _T("   --drain-replace              drain live replacement video at input EOF\n")
         _T("\n")
         _T("   --log <filename>             set log file\n")
         _T("   --log-level <string>         set log level\n")
@@ -2939,6 +3019,10 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     if (IS_OPTION("replace-format")) {
         i++;
         prm.replacefileformat = strInput[i];
+        return 0;
+    }
+    if (IS_OPTION("drain-replace")) {
+        prm.drainReplaceEOF = true;
         return 0;
     }
     if (IS_OPTION("cut-list")) {
@@ -3095,7 +3179,7 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     return 1;
 }
 
-int _tmain(const int argc, const TCHAR **argv) {
+int runTSReplaceCLI(const int argc, const TCHAR **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
 #endif //#if defined(_WIN32) || defined(_WIN64)
@@ -3239,3 +3323,9 @@ int _tmain(const int argc, const TCHAR **argv) {
     }
     return (err == RGY_ERR_MORE_DATA || err == RGY_ERR_NONE) ? 0 : 1;
 }
+
+#ifndef TSREPLACE_LIBRARY
+int _tmain(const int argc, const TCHAR **argv) {
+    return runTSReplaceCLI(argc, argv);
+}
+#endif // TSREPLACE_LIBRARY

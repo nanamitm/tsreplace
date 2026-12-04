@@ -199,6 +199,8 @@ public:
     virtual int pid() const override;
 protected:
     virtual int startPipes() override;
+    bool m_exited;     // 終了済みで、m_exitStatusが有効
+    int m_exitStatus;  // waitpidで取得した状態
 };
 #endif //#if defined(_WIN32) || defined(_WIN64)
 

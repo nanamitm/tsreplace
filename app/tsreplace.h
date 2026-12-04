@@ -197,6 +197,9 @@ protected:
 };
 
 struct TSRReplaceParams {
+    // Optional streams; ownership transfers to TSReplace::init, including on failure.
+    FILE* inputStream = nullptr;
+    FILE* outputStream = nullptr;
     tstring input;
     tstring replacefile;
     tstring replacefileformat;
@@ -206,6 +209,7 @@ struct TSRReplaceParams {
     TSRReplaceStartPoint startpoint;
     int64_t replaceDelay;
     bool endAtReplaceEOF;
+    bool drainReplaceEOF;
     int eofCutDelayMs;
     tstring encoderPath;
     std::vector<tstring> encoderArgs;
@@ -217,7 +221,7 @@ struct TSRReplaceParams {
     bool removeNonTargetService;
     int selectService;
     bool copyFileTs;
-
+    bool passthroughVideo; // 映像を置換せず、入力の映像をそのまま出力する (置換映像・カット・置換遅延とは併用しない)
 
     TSRReplaceParams();
 };
@@ -269,6 +273,7 @@ protected:
     RGY_ERR writeReplacedVideo();
     RGY_ERR writeReplacedVideo(AVPacket *pkt);
     int64_t getOrigPtsOffset();
+    bool acceptVideoDTS(const int64_t dts);
     void pushPESPTS(std::vector<uint8_t>& buf, const int64_t pts, const uint8_t top4bit);
     bool isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_t size);
     uint8_t getvideoDecCtrlEncodeFormat(const int height);
@@ -353,6 +358,8 @@ protected:
     // 比較・演算は必ず同じ時間軸同士で行うこと。
     int64_t m_vidDTSOutMax;     // 動画フレームDTS最大値(出力制御用)
     int64_t m_vidDTSOut;        // 直前の動画フレームのDTS
+    int64_t m_vidDTSSrcLast;    // 最後に採用した元動画のDTS
+    int64_t m_vidDTSSrcPending; // 大きく飛んだため、次のフレームでの確認待ちのDTS
     int64_t m_vidFirstFramePTS; // 最初の動画フレームのPTS
     int64_t m_vidFirstKeyPTS;   // 最初の動画キーフレームのPTS
     TSRReplaceStartPoint m_startPoint; // 起点モード
@@ -369,6 +376,7 @@ protected:
     bool m_addHeaders; // ヘッダの挿入
     bool m_removeTypeD; // データの削除
     bool m_removeNonTargetService; // 非対象serviceの削除
+    bool m_passthroughVideo;       // 映像を置換せず、そのまま出力する
     int m_selectService; // 出力するserviceの番号
     bool m_copyFileTs; // ファイルのタイムスタンプをコピー
     TSRCutTimeline m_cut; // CM カット用のタイムライン
@@ -390,6 +398,7 @@ protected:
 
     // 置換映像EOF終了関連
     bool    m_endAtReplaceEOF;       // --end-at-replace-eof が有効か
+    bool    m_drainReplaceEOF;       // --drain-replace: live replacement shares the input duration
     int     m_eofCutDelayMs;         // EOF からの余裕時間(ms)
     int64_t m_endTimestampOut;       // 出力終了点 (90kHz単位)
     int64_t m_lastReplaceVidPTSOut;  // 最後に出力した置換映像のPTS

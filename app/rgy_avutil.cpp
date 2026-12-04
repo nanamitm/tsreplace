@@ -43,7 +43,7 @@ int64_t rational_rescale(int64_t v, rgy_rational<int> from, rgy_rational<int> to
 
 //必要なavcodecのdllがそろっているかを確認
 bool check_avcodec_dll() {
-#if defined(_WIN32) || defined(_WIN64)
+#if (defined(_WIN32) || defined(_WIN64)) && !defined(TSREPLACE_STATIC_FFMPEG)
     // static変数として、一度存在を確認したら再度チェックはしないように
     static bool check = false;
     if (check) return check;
@@ -798,7 +798,9 @@ tstring getAVVersions() {
 #if ENABLE_LIBAVDEVICE
     mes += std::string("avdevice   version: ") + ver2str(avdevice_version()) + "\n";
 #endif
+#if !defined(TSREPLACE_STATIC_FFMPEG)
     mes += std::string("swresample version: ") + ver2str(swresample_version()) + "\n";
+#endif // Static TS replacement does not use audio resampling.
     return char_to_tstring(mes);
 }
 

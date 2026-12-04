@@ -116,6 +116,7 @@ struct RGYTSDemuxProgram {
     RGYTS_PMT_PID pmt_pid;
     RGYService service;
     RGYTS_PSI pmtPsi; // PMT抽出用領域
+    std::unique_ptr<RGYTS_PSI> lastValidPmt; // CRC検証済みの直近のPMT (破損・未完成のセクションを使わないため)
 
     RGYTSDemuxProgram();
 };

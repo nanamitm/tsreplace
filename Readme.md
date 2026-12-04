@@ -18,11 +18,14 @@ tsの映像部分のみの置き換えを行い、サイズの圧縮を図るツ
 - [制限事項](#制限事項)
 - [ソースコードについて](#ソースコードについて)
 - [謝辞](#謝辞)
+- [Windows版の静的リンクビルド](#windows版の静的リンクビルド)
 - [ソースの構成](#ソースの構成)
 
 ## 想定動作環境
 ### Windows
 Windows 10/11 (x86/x64)  
+
+このブランチのWindows版はFFmpegを静的リンクします。実行時にFFmpeg DLLを配置する必要はありません。`-e`で使用する外部エンコーダ（QSVEncC、ffmpeg.exeなど）は別途用意してください。静的リンク化によってCLIにエンコーダが内蔵されるわけではなく、従来の`-r`／`-e`の使い方はそのままです。
 
 ### Linux
 Ubuntu 20.04 - 24.04 (x64/arm64) ほか
@@ -276,6 +279,10 @@ TvtPlayが約500msを先行送信する間に、TVTestがPMTから非同期で�
 ### --replace-format &lt;string&gt;
 置き換える映像の入っているファイルのフォーマットを指定します。
 
+### --drain-replace
+
+元TSの自然EOFで、置き換え映像に残ったフレームもEOFまで出力します。元TSと同じ入力全体を別経路でエンコードし、名前付きパイプなどで `-r` に渡す場合に使用します。元TSより長い置き換えファイルを指定すると、その残りも出力するため、通常のファイル置き換えでは既定のオフのまま使用してください。カットリスト指定時には適用しません。
+
 ### --add-aud
 映像パケットごとにAUDを自動挿入します。(デフォルト：オン)
 
@@ -331,6 +338,35 @@ TvtPlayが約500msを先行送信する間に、TVTestがPMTから非同期で�
 [tsreadex](https://github.com/xtne6f/tsreadex)を大変参考にさせていただきました。  
 どうもありがとうございました。
 
+
+## Windows版の静的リンクビルド
+
+Visual Studio C++、Windows SDK、CMake、vcpkgが必要です。
+
+```powershell
+.\Write_TSReplac\prepare-ffmpeg.ps1 -Architecture x64 -VcpkgRoot C:\vcpkg
+.\build-cli.ps1 -Architecture x64
+```
+
+出力は`Write_TSReplac/build/x64/Release/tsreplace.exe`です。`-Architecture x86`で32bit版、`-Configuration Debug`でデバッグ版を指定できます。静的FFmpegを別の場所に置く場合は`-FFmpegRoot <ルート>`を指定してください。CLIのみをビルドするので、GUI用darkmodelibはリンクしません。
+
+従来のVisual Studioソリューションも同じ静的ライブラリを使います。
+
+```powershell
+msbuild tsreplace.sln /p:Configuration=Release /p:Platform=x64 /m
+# 依存ライブラリを別配置する場合:
+msbuild tsreplace.sln /p:Configuration=Release /p:Platform=x64 /p:FFmpegStaticRoot=F:\Libraries\x64-windows-static /m
+```
+
+ソリューションからの出力先は従来どおり`_build/x64/Release/tsreplace.exe`です。DLLのコピー処理はありません。静的依存ライブラリは`/MT`（Debugは`/MTd`）でビルドしてください。FFmpegの音声リサンプル処理は使用しないため、静的構成の`--check-avversion`ではswresampleのバージョンを表示しません。
+
+静的版の配布時はFFmpeg（LGPL-2.1-or-later）とOpenH264（BSD-2-Clause）、nv-codec-headers（MIT）、AMFヘッダー（MIT）のライセンス、対応ソースと再リンク手順も提供してください。アプリケーションのMITライセンスは`app/LICENSE`にあります。対応ソースZIPは`Write_TSReplac/package_sources.py`で作成できます。
+
+```powershell
+python scripts/test_static_cli.py --tsreplace <tsreplace.exe> --ffmpeg <検証用ffmpeg.exe>
+```
+
+PEの通常／遅延インポートを検査し、EXEだけを置いたフォルダーとWindowsのみのPATHで情報表示とFFmpegの初期化を確認します。`--ffmpeg`を指定すると、標準入力・ファイル入力・エンコード済み映像の差し替えについて、全フレームのPTS、音声2PID保持、全体デコードを検証します。検証用ffmpeg.exeはtsreplace.exeのランタイム依存ではありません。
 
 ## ソースの構成
 Windows ... VCビルド  

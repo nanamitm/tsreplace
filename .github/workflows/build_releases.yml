@@ -154,10 +154,9 @@ jobs:
           submodules: true
           fetch-depth: 0
 
-      - name: Checkout dependencies
-        run: |
-          curl -s -o ffmpeg_lgpl.7z -L https://github.com/rigaya/ffmpeg_dlls_for_hwenc/releases/download/20260812/ffmpeg_dlls_for_hwenc_20260812.7z
-          7z x -offmpeg_lgpl -y ffmpeg_lgpl.7z
+      - name: Build static FFmpeg dependencies
+        shell: pwsh
+        run: ./Write_TSReplac/prepare-ffmpeg.ps1 -Architecture ${{ matrix.arch }} -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@v2
@@ -168,11 +167,25 @@ jobs:
         run: |
           msbuild tsreplace.sln /t:build /p:configuration=Release /p:Platform=${{ matrix.arch }} -maxcpucount
 
+      - name: Validate static CLI dependencies and isolated execution
+        shell: pwsh
+        run: python scripts/test_static_cli.py --tsreplace _build/${{ matrix.platform }}/Release/tsreplace.exe --work-dir work/release-cli-smoke
+
+      - name: Package corresponding sources
+        shell: pwsh
+        run: python Write_TSReplac/package_sources.py --vcpkg-root $env:VCPKG_INSTALLATION_ROOT --output tsreplace_sources_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.zip
+
       - name: Create archive
         run: |
           mkdir tsreplace_Release
           copy _build\${{ matrix.platform }}\Release\tsreplace*.exe tsreplace_Release
-          copy _build\${{ matrix.platform }}\Release\*.dll tsreplace_Release
+          copy Readme.md tsreplace_Release
+          mkdir tsreplace_Release\licenses
+          copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\ffmpeg\copyright tsreplace_Release\licenses\FFmpeg-LGPL.txt
+          copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\openh264\copyright tsreplace_Release\licenses\OpenH264-BSD.txt
+          copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\ffnvcodec\copyright tsreplace_Release\licenses\nv-codec-headers-MIT.txt
+          copy work\vcpkg-installed\${{ matrix.arch }}-windows-static\share\amd-amf\copyright tsreplace_Release\licenses\AMF-headers-MIT.txt
+          copy app\LICENSE tsreplace_Release\licenses\tsreplace-MIT.txt
           7z a -mx9 tsreplace_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z .\tsreplace_Release\*
 
       - name: Check dll
@@ -192,7 +205,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tsreplace_release_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}
-          path: tsreplace_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z
+          path: |
+            tsreplace_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.7z
+            tsreplace_sources_${{ needs.prepare.outputs.version_name }}_${{ matrix.platform }}.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -226,8 +241,8 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -d '' ASSETS < <(find release-assets -type f -print0)
-          if (( ${#ASSETS[@]} != 4 )); then
-            echo "ERROR: expected 4 release assets, found ${#ASSETS[@]}."
+          if (( ${#ASSETS[@]} != 6 )); then
+            echo "ERROR: expected 6 release assets, found ${#ASSETS[@]}."
             exit 1
           fi
 
@@ -249,14 +264,17 @@ jobs:
 
           ARCHIVE_COUNT="$(find release-assets -type f -name '*.7z' | wc -l)"
           PACKAGE_COUNT="$(find release-assets -type f -name '*.deb' | wc -l)"
-          if (( ARCHIVE_COUNT != 2 || PACKAGE_COUNT != 2 )); then
-            echo "ERROR: expected 2 Windows archives and 2 Debian packages."
+          SOURCE_COUNT="$(find release-assets -type f -name '*.zip' | wc -l)"
+          if (( ARCHIVE_COUNT != 2 || PACKAGE_COUNT != 2 || SOURCE_COUNT != 2 )); then
+            echo "ERROR: expected 2 Windows archives, 2 corresponding-source ZIPs and 2 Debian packages."
             exit 1
           fi
 
           for REQUIRED in \
             "tsreplace_${VERSION}_Win32.7z" \
-            "tsreplace_${VERSION}_x64.7z"; do
+            "tsreplace_${VERSION}_x64.7z" \
+            "tsreplace_sources_${VERSION}_Win32.zip" \
+            "tsreplace_sources_${VERSION}_x64.zip"; do
             if [[ -z "${BASENAMES[$REQUIRED]+x}" ]]; then
               echo "ERROR: required release asset is missing: $REQUIRED"
               exit 1

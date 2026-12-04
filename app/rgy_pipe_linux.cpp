@@ -26,6 +26,7 @@
 // --------------------------------------------------------------------------------------------
 
 #if !(defined(_WIN32) || defined(_WIN64))
+#include <cerrno>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -35,7 +36,9 @@
 #include "rgy_tchar.h"
 
 RGYPipeProcessLinux::RGYPipeProcessLinux() :
-    RGYPipeProcess() {
+    RGYPipeProcess(),
+    m_exited(false),
+    m_exitStatus(0) {
 }
 
 RGYPipeProcessLinux::~RGYPipeProcessLinux() {
@@ -78,7 +81,15 @@ int RGYPipeProcessLinux::run(const tstring& cmd_line, const TCHAR *exedir, uint3
 }
 
 int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exedir, uint32_t priority, bool hidden, bool minimized) {
-    startPipes();
+    if (startPipes()) {
+        return 1;
+    }
+    m_exited = false;
+    // fork後の子プロセスでは、他スレッドがロックを保持している可能性のあるメモリ確保等を行わない
+    std::vector<const TCHAR *> pargs(args.size() + 1, nullptr);
+    for (size_t i = 0; i < args.size(); i++) {
+        pargs[i] = args[i].c_str();
+    }
 
     m_phandle = fork();
     if (m_phandle < 0) {
@@ -99,12 +110,8 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
             ::close(m_pipe.stdErr.h_read);
             dup2(m_pipe.stdErr.h_write, STDERR_FILENO);
         }
-        std::vector<const TCHAR *> pargs(args.size() + 1, nullptr);
-        for (size_t i = 0; i < args.size(); i++) {
-            pargs[i] = args[i].c_str();
-        }
-        int ret = execvp(pargs[0], (char *const *)pargs.data());
-        exit(-1);
+        execvp(pargs[0], (char *const *)pargs.data());
+        _exit(127); // 親プロセスから複製されたstdioバッファを出力しない
     }
     //親プロセス
     if (m_pipe.stdIn.mode) {
@@ -305,20 +312,31 @@ tstring RGYPipeProcessLinux::getOutput() {
 }
 
 bool RGYPipeProcessLinux::processAlive() {
+    if (m_exited) {
+        return false;
+    }
     int status = 0;
-    return 0 == waitpid(m_phandle, &status, WNOHANG);
+    const auto ret = waitpid(m_phandle, &status, WNOHANG);
+    if (ret == m_phandle) { // 終了コードは一度しか取得できないので保存しておく
+        m_exited = true;
+        m_exitStatus = status;
+    }
+    return ret == 0;
 }
 
 int RGYPipeProcessLinux::waitAndGetExitCode() {
-    int status = 0;
-    if (waitpid(m_phandle, &status, 0) == -1) {
-        return 1; // waitpid() failed
+    if (!m_exited) {
+        int status = 0;
+        pid_t ret = 0;
+        while ((ret = waitpid(m_phandle, &status, 0)) == -1 && errno == EINTR) {}
+        if (ret == -1) {
+            return 1; // waitpid() failed
+        }
+        m_exited = true;
+        m_exitStatus = status;
     }
-    int ret = 0;
-    if (WIFEXITED(status)) {
-        ret = WEXITSTATUS(status);
-    }
-    return ret;
+    // シグナルによる異常終了を正常終了として扱わない
+    return WIFEXITED(m_exitStatus) ? WEXITSTATUS(m_exitStatus) : 128 + WTERMSIG(m_exitStatus);
 }
 
 int RGYPipeProcessLinux::wait(uint32_t timeout) {
