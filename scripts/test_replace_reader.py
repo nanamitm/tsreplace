@@ -144,6 +144,18 @@ class Tester:
             path.write_bytes(data[:header + offset] + value + data[header + offset + len(value):])
             assert 0 <= self.execute(path).returncode < 256, offset
 
+    def test_no_keyframe(self):
+        source = self.encode("long-gop.ts", "libx264", "-g", "240", "-bf", "0")
+        replacement = self.root / "without-keyframe.ts"
+        run(self.ffmpeg + ["-i", source, "-ss", "1", "-t", "1", "-map", "0:v", "-c", "copy", "-copyinkf", replacement])
+        previous = b"existing recording"
+        self.output.write_bytes(previous)
+        result = subprocess.run(
+            [str(a) for a in (self.exe, "-i", self.input, "-r", replacement, "-o", self.output)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT)
+        assert 0 < result.returncode < 256 and b"without a keyframe" in result.stdout, result.stdout[-1000:]
+        assert self.output.read_bytes() == previous
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

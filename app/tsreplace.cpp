@@ -946,6 +946,10 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
         AddMessage(RGY_LOG_ERROR, _T("error while reading file, %s\n"), qsv_av_err2str(ret_read_frame).c_str());
         return { 1, nullptr };
     }
+    if (!m_Demux.video.gotFirstKeyframe) {
+        AddMessage(RGY_LOG_ERROR, _T("Reached end of video input without a keyframe.\n"));
+        return { AVERROR_INVALIDDATA, nullptr };
+    }
     return { AVERROR_EOF, nullptr };
 }
 
@@ -2806,6 +2810,13 @@ RGY_ERR TSReplace::restruct() {
         }
     }
 
+    // Check that replacement video can actually be read before discarding an existing output.
+    // The first packet stays queued for the output loop.
+    if (m_videoReplace) {
+        if (auto err = std::get<0>(m_videoReplace->getFrontPktPtsDts()); err != RGY_ERR_NONE) {
+            return err;
+        }
+    }
     if (auto err = truncateOutput(); err != RGY_ERR_NONE) {
         return err;
     }
