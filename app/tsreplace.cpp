@@ -1130,14 +1130,21 @@ RGY_ERR TSReplace::close() {
             m_threadOutputTS->join();
         }
         m_threadOutputTS.reset();
-        if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
-            sts = err;
-        }
     }
     m_queueOutput.reset();
 
     m_fpTSIn.reset();
-    m_fpTSOut.reset();
+    if (auto fp = m_fpTSOut.release(); fp != nullptr) {
+        // バッファに残ったデータはここで書き込まれるので、その結果も確認する
+        const bool flushFailed = fflush(fp) != 0 || ferror(fp) != 0;
+        const bool closeFailed = fclose(fp) != 0;
+        if ((flushFailed || closeFailed) && m_outputError.exchange(RGY_ERR_OUT_OF_RESOURCES) == RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
+        }
+    }
+    if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
+        sts = err;
+    }
     if (m_copyFileTs
         && _tcscmp(m_fileOut.c_str(), _T("-")) != 0
         && _tcscmp(m_fileTS.c_str(), _T("-")) != 0
@@ -1457,6 +1464,7 @@ RGY_ERR TSReplace::initOutputThread() {
                 continue;
             }
             if (_fwrite_nolock(writeBuffer.data(), 1, (size_t)bytes_read, m_fpTSOut.get()) != (size_t)bytes_read) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
                 m_outputError = RGY_ERR_OUT_OF_RESOURCES;
                 break;
             }
@@ -1511,6 +1519,9 @@ RGY_ERR TSReplace::writePacket(RGYTSPacket *pkt) {
     // 標準出力ではキューもスレッドも作らず、従来どおり即時に書き込む。
     if (m_outputIsPipe) {
         if (_fwrite_nolock(pkt->data(), 1, pkt->datasize(), m_fpTSOut.get()) != pkt->datasize()) {
+            if (m_outputError.exchange(RGY_ERR_OUT_OF_RESOURCES) == RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
+            }
             return RGY_ERR_OUT_OF_RESOURCES;
         }
         return RGY_ERR_NONE;
@@ -2453,6 +2464,9 @@ RGY_ERR TSReplace::restruct() {
         }
 
         for (auto& tspkt : tsPackets) {
+            if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE) {
+                return err;
+            }
             // 多重化順序による遅れを考慮し、各音声PIDの境界PESまで読み進める。
             // PMTにだけ存在する音声PIDやPTSのない音声は、入力EOFまで待つ。
             if (tailTrimReached && std::all_of(tailAudioPIDs.begin(), tailAudioPIDs.end(),
