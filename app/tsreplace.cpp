@@ -2698,7 +2698,7 @@ RGY_ERR TSReplace::restruct() {
                 && tailTrimPTS() != TIMESTAMP_INVALID_VALUE
                 && curTimestamp != TIMESTAMP_INVALID_VALUE
                 && diffTimestampTsAMinusB(curTimestamp, tailTrimPTS()) >= 0) {
-                AddMessage(RGY_LOG_DEBUG, _T("Reached tail trim %11lld; draining audio PES.\n"),
+                AddMessage(RGY_LOG_DEBUG, _T("Reached tail trim %11lld; draining audio and caption PES.\n"),
                     (long long)tailTrimPTS());
                 tailTrimReached = true;
                 if (const auto targetService = m_demuxer->service(); targetService != nullptr) {
@@ -2712,13 +2712,13 @@ RGY_ERR TSReplace::restruct() {
                 }
             }
             if (tailTrimReached) {
-                // 音声以外はこれ以上出力せず、映像の出力時計も進めない。
+                // 音声と字幕以外はこれ以上出力せず、映像の出力時計も進めない。
                 const auto pid = tspkt->header.PID;
-                if (std::find(tailAudioPIDs.begin(), tailAudioPIDs.end(), pid) == tailAudioPIDs.end()
-                    || m_pidCutState[pid].tailTrimReached) {
+                const auto isTailAudio = std::find(tailAudioPIDs.begin(), tailAudioPIDs.end(), pid) != tailAudioPIDs.end();
+                if (!isCutPES(pid) || (isTailAudio && m_pidCutState[pid].tailTrimReached)) {
                     continue;
                 }
-                if (tspkt->header.PayloadStartFlag) {
+                if (isTailAudio && tspkt->header.PayloadStartFlag) {
                     auto& state = m_pidCutState[pid];
                     // 境界の直前に始まったフレームの続きが、境界以降のPESに入っていることがある。
                     if (auto err = finalizeHeldADTSPES(pid, state, false); err != RGY_ERR_NONE) {
