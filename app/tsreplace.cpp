@@ -1989,7 +1989,7 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
     // 最後に出力した置換映像のPTSを記録 (EOF時の終了しきい値計算用)
     m_lastReplaceVidPTSOut = pts;
 
-    int add_aud_len = (addAud) ? ((replaceToHEVC) ? 7 : 6) : 0;
+    const int add_aud_len = (addAud) ? ((replaceToHEVC) ? 7 : 6) : 0;
     const  uint8_t *header = nullptr;
     int add_header_len = 0;
     if (addHeader) {
@@ -2000,16 +2000,47 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
         }
     }
 
+    if (avpkt->size <= 0) {
+        return RGY_ERR_NONE;
+    }
+    // ヘッダが1パケットに収まらないこともあるので、PES全体を組み立ててからTSパケットに分割する
+    static const uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
+    std::vector<uint8_t> pes;
+    pes.reserve(19 + add_aud_len + add_header_len + avpkt->size);
+    pes.insert(pes.end(), PES_START_CODE, PES_START_CODE + sizeof(PES_START_CODE));
+    pes.push_back(vidStreamID); // stream id
+    pes.push_back(0);
+    pes.push_back(0);
+    pes.push_back(0x80);
+    pes.push_back(addDts ? (0x80 | 0x40) : 0x80);
+    pes.push_back(addDts ? 10 : 5); // pes_header_len
+    if (addDts) {
+        pushPESPTS(pes, pts, 0x30);
+        pushPESPTS(pes, dts, 0x10);
+    } else {
+        pushPESPTS(pes, pts, 0x20);
+    }
+    if (add_aud_len > 0) {
+        static const uint8_t NAL_START_CODE[4] = { 0x00, 0x00, 0x00, 0x01 };
+        pes.insert(pes.end(), NAL_START_CODE, NAL_START_CODE + sizeof(NAL_START_CODE));
+        if (replaceToHEVC) {
+            pes.push_back(NALU_HEVC_AUD << 1);
+            pes.push_back(0x01);
+        } else {
+            pes.push_back(NALU_H264_AUD);
+        }
+        pes.push_back((getAudValue(avpkt) << 5) | 0x10);
+    }
+    if (add_header_len > 0) {
+        pes.insert(pes.end(), header, header + add_header_len);
+    }
+    pes.insert(pes.end(), avpkt->data, avpkt->data + avpkt->size);
+
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
-    for (int i = 0; i < avpkt->size; ) {
-        const int pes_header_len = (i > 0) ? 0 : (14 + (addDts ? 5 : 0));
-        const int min_adaption_len = (false /*無効化*/ && i == 0 && isKey) ? 2 : 0;
-        int len = std::min(184 - min_adaption_len, avpkt->size + pes_header_len + add_aud_len + add_header_len - i);
-        if (pes_header_len + add_aud_len + add_header_len + min_adaption_len > 184) {
-            AddMessage(RGY_LOG_ERROR, _T("Header size %d is too long, unsupported!\n"), add_header_len);
-            return RGY_ERR_UNSUPPORTED;
-        }
+    const int pesSize = (int)pes.size();
+    for (int i = 0; i < pesSize; ) {
+        const int len = std::min(184, pesSize - i);
         m_vidCounter = (m_vidCounter + 1) & 0x0f;
 
         pkt.packet.clear();
@@ -2024,41 +2055,8 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
                 pkt.packet.insert(pkt.packet.end(), 182 - len, 0xff);
             }
         }
-        if (pes_header_len > 0) {
-            static uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
-            pkt.packet.insert(pkt.packet.end(), PES_START_CODE, PES_START_CODE + sizeof(PES_START_CODE));
-            pkt.packet.push_back(vidStreamID); // stream id
-            pkt.packet.push_back(0);
-            pkt.packet.push_back(0);
-            pkt.packet.push_back(0x80);
-            pkt.packet.push_back(addDts ? (0x80 | 0x40) : 0x80);
-            pkt.packet.push_back(addDts ? 10 : 5); // pes_header_len
-            if (addDts) {
-                pushPESPTS(pkt.packet, pts, 0x30);
-                pushPESPTS(pkt.packet, dts, 0x10);
-            } else {
-                pushPESPTS(pkt.packet, pts, 0x20);
-            }
-        }
-        if (add_aud_len > 0) {
-            static uint8_t NAL_START_CODE[4] = { 0x00, 0x00, 0x00, 0x01 };
-            pkt.packet.insert(pkt.packet.end(), NAL_START_CODE, NAL_START_CODE + sizeof(NAL_START_CODE));
-            if (replaceToHEVC) {
-                pkt.packet.push_back(NALU_HEVC_AUD << 1);
-                pkt.packet.push_back(0x01);
-            } else {
-                pkt.packet.push_back(NALU_H264_AUD);
-            }
-            pkt.packet.push_back((getAudValue(avpkt) << 5) | 0x10);
-        }
-        if (add_header_len > 0) {
-            pkt.packet.insert(pkt.packet.end(), header, header + add_header_len);
-        }
-
-        pkt.packet.insert(pkt.packet.end(), avpkt->data + i, avpkt->data + i + len - pes_header_len - add_aud_len - add_header_len);
-        i += (len - pes_header_len - add_aud_len - add_header_len);
-        add_aud_len = 0;
-        add_header_len = 0;
+        pkt.packet.insert(pkt.packet.end(), pes.begin() + i, pes.begin() + i + len);
+        i += len;
         writePacket(&pkt);
     }
     return RGY_ERR_NONE;
