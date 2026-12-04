@@ -205,7 +205,12 @@ protected:
     virtual int startPipes() override;
     bool m_exited;     // 終了済みで、m_exitStatusが有効
     int m_exitStatus;  // waitpidで取得した状態
+    bool m_groupRegistered; // m_phandleのプロセスグループを、シグナル転送先として登録済み
 };
+
+// 起動中のエンコーダのプロセスグループすべてにシグナルを送る。シグナルハンドラから呼び出せる。
+// エンコーダは自身のプロセスグループで動作するため、端末のCtrl+C等は呼び出し側で転送する。
+void rgy_pipe_signal_process_groups(int sig);
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
 std::unique_ptr<RGYPipeProcess> createRGYPipeProcess();

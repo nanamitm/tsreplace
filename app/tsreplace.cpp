@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <io.h>
 #else
+#include <csignal>
 #include <poll.h>
 #include <unistd.h>
 #endif
@@ -1204,10 +1205,18 @@ RGY_ERR TSReplace::close() {
         m_encoder->stdInFpClose();
     }
     if (m_encoder) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        // 残りのフレームを出力中のエンコーダは待ち、入出力が5秒間進まない場合に止まっているとみなす。
+        // 標準エラー出力は、止まったまま進捗表示だけを続けるエンコーダがありうるため含めない。
+        constexpr auto stallLimit = std::chrono::seconds(5);
+        auto progress = m_encoderProgress.load();
+        auto deadline = std::chrono::steady_clock::now() + stallLimit;
         while (m_encoder->processAlive() || !m_encoderSendDone || !m_encoderOutDone || !m_encoderErrDone) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                AddMessage(RGY_LOG_ERROR, _T("Encoder did not stop within 5 seconds; terminating its processes.\n"));
+            const auto now = std::chrono::steady_clock::now();
+            if (const auto current = m_encoderProgress.load(); current != progress) {
+                progress = current;
+                deadline = now + stallLimit;
+            } else if (now >= deadline) {
+                AddMessage(RGY_LOG_ERROR, _T("Encoder made no progress for 5 seconds while stopping; terminating its processes.\n"));
                 m_encoder->terminate();
                 sts = RGY_ERR_RUN_PROCESS;
                 break;
@@ -2698,6 +2707,8 @@ RGY_ERR TSReplace::initEncoder() {
                 AddMessage(RGY_LOG_WARN, _T("Encoder stopped reading before the end of input.\n"));
                 m_encoder->stdInFpClose();
                 encoderClosed = true;
+            } else {
+                m_encoderProgress++;
             }
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder input EOF.\n"));
@@ -2711,6 +2722,7 @@ RGY_ERR TSReplace::initEncoder() {
         std::vector<uint8_t> buffer;
         while (m_encoder->stdOutRead(buffer) >= 0) {
             if (buffer.size() > 0) {
+                m_encoderProgress++;
                 m_encQueueOut->pushData(buffer.data(), buffer.size(), std::numeric_limits<int>::max());
                 buffer.clear();
             }
@@ -3524,9 +3536,32 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     return 1;
 }
 
+#if !(defined(_WIN32) || defined(_WIN64))
+// エンコーダは自身のプロセスグループで動作し、端末からのCtrl+C等を直接受け取らないため、転送してから終了する。
+static void forwardTerminationSignal(int sig) {
+    rgy_pipe_signal_process_groups(sig);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void installTerminationSignalForwarding() {
+    for (int sig : { SIGINT, SIGTERM, SIGHUP }) {
+        struct sigaction current = {};
+        // nohup等で無視する設定になっている場合は、その設定を維持する。
+        if (sigaction(sig, nullptr, &current) == 0 && current.sa_handler == SIG_IGN) continue;
+        struct sigaction action = {};
+        action.sa_handler = forwardTerminationSignal;
+        sigemptyset(&action.sa_mask);
+        sigaction(sig, &action, nullptr);
+    }
+}
+#endif
+
 int runTSReplaceCLI(const int argc, const TCHAR **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
+#else
+    installTerminationSignalForwarding();
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
     //log-levelの取得

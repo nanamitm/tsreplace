@@ -34,13 +34,43 @@
 #include <unistd.h>
 #include <poll.h>
 #include <sys/wait.h>
+#include <atomic>
 #include "rgy_pipe.h"
 #include "rgy_tchar.h"
+
+namespace {
+// シグナルハンドラから参照するため、ロックを使わない固定長の表で管理する。
+std::atomic<pid_t> g_encoderGroups[64];
+static_assert(std::atomic<pid_t>::is_always_lock_free, "signal handlers need lock-free atomics");
+
+bool registerEncoderGroup(pid_t group) {
+    for (auto& slot : g_encoderGroups) {
+        pid_t empty = 0;
+        if (slot.compare_exchange_strong(empty, group)) return true;
+    }
+    return false;
+}
+
+void unregisterEncoderGroup(pid_t group) {
+    for (auto& slot : g_encoderGroups) {
+        pid_t expected = group;
+        if (slot.compare_exchange_strong(expected, 0)) return;
+    }
+}
+} // namespace
+
+void rgy_pipe_signal_process_groups(int sig) {
+    for (auto& slot : g_encoderGroups) {
+        const pid_t group = slot.load();
+        if (group > 0) kill(-group, sig);
+    }
+}
 
 RGYPipeProcessLinux::RGYPipeProcessLinux() :
     RGYPipeProcess(),
     m_exited(false),
-    m_exitStatus(0) {
+    m_exitStatus(0),
+    m_groupRegistered(false) {
 }
 
 RGYPipeProcessLinux::~RGYPipeProcessLinux() {
@@ -122,6 +152,8 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
         _exit(127); // 親プロセスから複製されたstdioバッファを出力しない
     }
     //親プロセス
+    // 子がsetpgidする前のシグナルは、まだ同じプロセスグループにいる子にも届くため、ここで登録すれば取りこぼさない。
+    m_groupRegistered = registerEncoderGroup(m_phandle);
     // execとの競合時(EACCES)には、子側で既にプロセスグループを作成済み。
     setpgid(m_phandle, m_phandle);
     if (m_pipe.stdIn.mode) {
@@ -140,6 +172,10 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
 }
 
 void RGYPipeProcessLinux::close() {
+    if (m_groupRegistered) {
+        unregisterEncoderGroup(m_phandle);
+        m_groupRegistered = false;
+    }
     if (m_pipe.stdIn.fp) {
         fclose(m_pipe.stdIn.fp);
         m_pipe.stdIn.fp = nullptr;

@@ -410,6 +410,7 @@ protected:
     std::atomic<bool> m_encoderSendDone{true};
     std::atomic<bool> m_encoderOutDone{true};
     std::atomic<bool> m_encoderErrDone{true};
+    std::atomic<uint64_t> m_encoderProgress{0}; // エンコーダへの入力・エンコーダからの出力の進捗。終了待ちで停止を判定する
     std::unique_ptr<RGYQueueBuffer> m_encQueueOut; // エンコーダ → m_videoReplace への転送用
 
     // 置換遅延関連

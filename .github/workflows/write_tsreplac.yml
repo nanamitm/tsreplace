@@ -46,6 +46,14 @@ jobs:
       - name: Test standalone CLI without FFmpeg DLLs
         shell: pwsh
         run: python scripts/test_static_cli.py --tsreplace Write_TSReplac/build/${{ matrix.architecture }}/Release/tsreplace.exe --work-dir work/static-cli-smoke
+      - name: Install FFmpeg for encoder process tests
+        shell: pwsh
+        run: choco install ffmpeg --yes --no-progress
+      - name: Test external encoder and interruptible shutdown
+        shell: pwsh
+        run: >-
+          python scripts/test_encoder_process.py --tsreplace Write_TSReplac/build/${{ matrix.architecture }}/Release/tsreplace.exe
+          --ffmpeg C:/ProgramData/chocolatey/bin/ffmpeg.exe --work-dir work/encoder-process-test
       - name: Package corresponding sources
         shell: pwsh
         run: python Write_TSReplac/package_sources.py --vcpkg-root $env:VCPKG_INSTALLATION_ROOT --output work/Write_TSReplac-sources.zip

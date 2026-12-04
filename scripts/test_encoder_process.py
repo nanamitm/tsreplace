@@ -12,6 +12,23 @@ from pathlib import Path
 from test_replace_output import AUDIO, Output, pid, run
 
 TIMEOUT = 60
+STALL_MESSAGE = "Encoder made no progress for 5 seconds"
+
+
+def process_gone(target, timeout=3.0):
+    """Linuxで、プロセスが終了済み(ゾンビを含む)になるまで待つ。SIGKILLの配送は非同期のため、すぐには消えない。"""
+    import time
+    status = Path(f"/proc/{target}/stat")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if status.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 # 用意した映像を出力する模擬エンコーダー。引数は、動作・出力する映像・記録先・確認用の引数。
 FAKE_ENCODER = r'''
@@ -41,15 +58,21 @@ def drain():
     while sys.stdin.buffer.read(1 << 20):
         pass
 reader = threading.Thread(target=drain)
-if mode in ("normal", "delayed"):
+if mode in ("normal", "delayed", "flushing"):
     reader.start()
 with open(video, "rb") as f:
     shutil.copyfileobj(f, sys.stdout.buffer)
 sys.stdout.buffer.flush()
-if mode in ("normal", "delayed"):
+if mode in ("normal", "delayed", "flushing"):
     reader.join()
 if mode == "delayed":
     time.sleep(0.2)
+if mode == "flushing":
+    # 入力終了後も、停止判定の5秒を超えて少しずつ出力を続ける(先読みの多いエンコーダーの残りフレームの出力)
+    for _ in range(16):
+        sys.stdout.buffer.write(b"\x47\x1f\xff\x10" + b"\xff" * 184)
+        sys.stdout.buffer.flush()
+        time.sleep(0.5)
 if mode == "blocked":
     child.wait()
 os._exit(3 if mode == "crash" else 0)
@@ -140,7 +163,7 @@ class Tester:
             assert self.encode("delayed", self.video, "--cut-list", cut) == 0
         try:
             assert self.encode(mode, self.video, "--cut-list", cut, wait_timeout=15) != 0
-            assert "Encoder did not stop within 5 seconds" in (self.root / "log.txt").read_text(errors="replace")
+            assert STALL_MESSAGE in (self.root / "log.txt").read_text(errors="replace")
             child = json.loads(self.report.read_text())["child"]
             if os.name == "nt":
                 import ctypes
@@ -157,15 +180,53 @@ class Tester:
                     finally:
                         kernel.CloseHandle(handle)
             else:
-                status = Path(f"/proc/{child}/stat")
-                assert not status.exists() or status.read_text().rsplit(")", 1)[1].split()[0] == "Z", "子孫プロセスが残っています"
+                assert process_gone(child), "子孫プロセスが残っています"
         finally:
-            if os.name != "nt" and self.report.exists():
-                import signal
-                try:
-                    os.killpg(json.loads(self.report.read_text())["pid"], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            self.kill_encoder_group()
+
+    def kill_encoder_group(self):
+        if os.name != "nt" and self.report.exists():
+            import signal
+            try:
+                os.killpg(json.loads(self.report.read_text())["pid"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def test_flushing_encoder_stop(self):
+        """入力終了後も出力を続けているエンコーダーは、5秒を超えても強制終了しない。"""
+        first = Output(self.input.read_bytes()).video()[0][0]
+        cut = self.root / "flushing-tail.txt"
+        cut.write_text(f"# tsreplace-cut-v2\ntimebase=90000\ncut {first + 3 * 90000} -1\n")
+        assert self.encode("flushing", self.video, "--cut-list", cut, wait_timeout=30) == 0
+        assert STALL_MESSAGE not in (self.root / "log.txt").read_text(errors="replace")
+
+    def test_interrupt_forwarding(self):
+        """別のプロセスグループで動作するエンコーダーにも、tsreplaceへの割り込みを転送する。"""
+        if os.name == "nt":
+            return
+        import signal
+        import time
+        self.report.unlink(missing_ok=True)
+        command = [self.exe, "-i", self.input, "-o", self.output, "--encoder",
+                   sys.executable, self.encoder, "blocked", self.video, self.report]
+        with open(self.root / "log.txt", "wb") as log:
+            process = subprocess.Popen([str(a) for a in command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
+        try:
+            deadline = time.monotonic() + 10
+            while not self.report.exists() or not self.report.read_text():
+                assert time.monotonic() < deadline and process.poll() is None, "エンコーダーが起動しません"
+                time.sleep(0.05)
+            time.sleep(0.2)  # 書き込み途中のreportを読まないよう待つ
+            report = json.loads(self.report.read_text())
+            # 端末のCtrl+Cと異なり、tsreplaceだけに送る。エンコーダーへは転送でのみ届く。
+            process.send_signal(signal.SIGINT)
+            assert self.wait(process, 10) == -signal.SIGINT
+            assert process_gone(report["pid"]) and process_gone(report["child"]), "エンコーダーが残っています"
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            self.kill_encoder_group()
 
     def test_live_input_stop(self):
         """入力パイプが開いたままでも、置換映像のEOFで終了できる。"""
