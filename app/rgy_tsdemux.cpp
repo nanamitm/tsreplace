@@ -231,22 +231,34 @@ std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePAT(const uint8_t *payload, const 
     return nullptr;
 }
 
-void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program) {
+bool RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program) {
     auto psi = &program->pmtPsi;
-    auto& service = program->service;
-    if (psi->section_length < 9) {
-        return;
-    }
+    if (psi->section_length < 13) return false;
     const uint8_t *table = psi->data;
+    const int tableLen = 3 + psi->section_length - 4;
+    const int programInfoLength = ((table[10] & 0x0f) << 8) | table[11];
+    int pos = 12 + programInfoLength;
+    const auto validDescriptors = [table](int start, int end) {
+        while (start < end) {
+            if (end - start < 2 || table[start + 1] > end - start - 2) return false;
+            start += 2 + table[start + 1];
+        }
+        return true;
+    };
+    if (pos > tableLen || !validDescriptors(12, pos)) return false;
+    for (int es = pos; es < tableLen; ) {
+        if (tableLen - es < 5) return false;
+        const int length = ((table[es + 3] & 0x0f) << 8) | table[es + 4];
+        const int end = es + 5 + length;
+        if (end > tableLen || !validDescriptors(es + 5, end)) return false;
+        es = end;
+    }
+
+    auto& service = program->service;
     service.programNumber = (table[3] << 8) | table[4];
     service.pidPcr = ((table[8] & 0x1f) << 8) | table[9];
     if (service.pidPcr == 0x1fff) {
         m_pcr = -1;
-    }
-    const int programInfoLength = ((table[10] & 0x03) << 8) | table[11];
-    int pos = 3 + 9 + programInfoLength;
-    if (psi->section_length < pos) {
-        return;
     }
 
     const int lastAudio1Pid = service.aud0.stream.pid;
@@ -269,18 +281,17 @@ void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program) {
     bool maybeCProfile = false;
     bool audio1ComponentTagUnknown = true;
 
-    const int tableLen = 3 + psi->section_length - 4/*CRC32*/;
     while (pos + 4 < tableLen) {
         const auto streamType = (RGYTSStreamType)table[pos];
         const int esPid = ((table[pos + 1] & 0x1f) << 8) | table[pos + 2];
-        const int esInfoLength = ((table[pos + 3] & 0x03) << 8) | table[pos + 4];
+        const int esInfoLength = ((table[pos + 3] & 0x0f) << 8) | table[pos + 4];
         RGYTSStreamInfo streamInfo = { streamType, esPid };
         service.pidList.push_back(streamInfo);
         if (pos + 5 + esInfoLength <= tableLen) {
             int componentTag = 0xff;
             for (int i = pos + 5; i + 2 < pos + 5 + esInfoLength; i += 2 + table[i + 1]) {
                 // stream_identifier_descriptor
-                if (table[i] == 0x52) {
+                if (table[i] == 0x52 && table[i + 1] == 1) {
                     componentTag = table[i + 2];
                     break;
                 }
@@ -371,6 +382,7 @@ void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program) {
             AddMessage(loglevel, _T("  pid      0x%04x (%d) (type=%d)\n"), service.pidList[i].pid, service.pidList[i].pid, service.pidList[i].type);
         }
     }
+    return true;
 }
 
 void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter) {
@@ -378,8 +390,7 @@ void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, 
         done = parsePSI(&program->pmtPsi, payload, payloadSize, unitStart, counter);
         AddMessage(RGY_LOG_DEBUG, _T("PMT section length %d, version_number %d\n"), program->pmtPsi.section_length, program->pmtPsi.version_number);
         if (program->pmtPsi.version_number && program->pmtPsi.table_id == 2 && program->pmtPsi.current_next_indicator
-            && read16(program->pmtPsi.data + 3) == program->pmt_pid.program_number) {
-            parsePMT(program);
+            && read16(program->pmtPsi.data + 3) == program->pmt_pid.program_number && parsePMT(program)) {
             program->lastValidPmt = std::make_unique<RGYTS_PSI>(program->pmtPsi);
         }
     }

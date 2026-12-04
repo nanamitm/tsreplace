@@ -193,7 +193,35 @@ static bool testPMTProgramNumber() {
         && std::get<1>(result).psi && read16(std::get<1>(result).psi->data + 3) == 102;
 }
 
+static bool testMalformedPMT() {
+    const std::vector<std::vector<uint8_t>> invalidBodies = {
+        {0xe1, 0x22, 0xf4, 0x00}, // program_info_length exceeds the section
+        {0xe1, 0x22, 0xf0, 0x00, 0x02, 0xe1, 0x12, 0xf0, 0x02},
+        {0xe1, 0x22, 0xf0, 0x00, 0x02, 0xe1, 0x12, 0xf0, 0x02, 0x52, 0x01},
+    };
+    for (const auto& body : invalidBodies) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, 101);
+        const auto pat = makePAT(0, {{0x1f0, 101}});
+        const auto bad = makePSIPacket(0x1f0, 0, makeSection(2, 101, 1, body));
+        demuxer.parse(&pat);
+        if (std::get<1>(demuxer.parse(&bad)).psi || demuxer.service()) return false;
+        auto good = makePMT(0x1f0, 101, 0x111);
+        good.header.Counter = 1;
+        demuxer.parse(&good);
+        auto update = bad;
+        update.header.Counter = 2;
+        auto result = demuxer.parse(&update);
+        const auto& cached = std::get<1>(result).psi;
+        const auto service = demuxer.service();
+        if (!service || service->pidPcr != 0x101 || service->vid.stream.pid != 0x111
+            || !cached || cached->version_number != 0x20) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!testMalformedPMT()) { std::fprintf(stderr, "Malformed PMT replaced valid state\n"); return 1; }
     if (!testPMTProgramNumber()) { std::fprintf(stderr, "PMT service mismatch\n"); return 1; }
     if (!testUnusablePAT()) return 1;
     if (!testTargetServiceChange()) return 1;

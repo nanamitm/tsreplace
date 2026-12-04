@@ -148,7 +148,7 @@ protected:
     std::unique_ptr<RGYTS_PAT> parsePAT(const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
 
     void parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter);
-    void parsePMT(RGYTSDemuxProgram *program);
+    bool parsePMT(RGYTSDemuxProgram *program);
     int64_t parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet);
     int64_t packetPTS(const uint8_t *packet);
     int64_t parsePESPTS(const uint8_t *ptr);
