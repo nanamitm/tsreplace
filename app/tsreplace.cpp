@@ -2372,6 +2372,11 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
         AddMessage(RGY_LOG_DEBUG, _T("Only 1 service exist, remove non target service = false.\n"));
     }
 
+    if (!m_demuxer->isSelectedServiceFound()) {
+        AddMessage(RGY_LOG_WARN, _T("Service %s not found, service ID %d will be used instead.\n"),
+            (m_selectService < 0 ? serviceOrderToStr(-1 * m_selectService) : strsprintf(_T("ID %d"), m_selectService)).c_str(), service->programNumber);
+    }
+
     m_vidPIDReplace = service->vid.stream.pid;
     AddMessage(RGY_LOG_INFO, _T("Target service ID %d, replace vid pid: 0x%04x (%d).\n"), service->programNumber, m_vidPIDReplace, m_vidPIDReplace);
 
