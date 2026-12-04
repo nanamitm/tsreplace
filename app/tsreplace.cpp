@@ -213,19 +213,33 @@ TSReplaceVideo::~TSReplaceVideo() {
 
 }
 
-void TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
+RGY_ERR TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
     static const uint8_t SC[] = { 0, 0, 0, 1 };
+    m_hevcMp42AnnexbBuffer.clear();
     if (pkt == NULL) {
+        if (m_Demux.video.extradataSize < 23) {
+            AddMessage(RGY_LOG_ERROR, _T("hevcMp42Annexb: invalid extradata size %d.\n"), m_Demux.video.extradataSize);
+            return RGY_ERR_INVALID_BINARY;
+        }
         m_hevcMp42AnnexbBuffer.reserve(m_Demux.video.extradataSize + 128);
         const uint8_t *ptr = m_Demux.video.extradata;
         const uint8_t *ptr_fin = ptr + m_Demux.video.extradataSize;
         ptr += 21;
         m_Demux.video.hevcNaluLengthSize = ((*ptr) & 3) + 1; ptr++;
         const int numOfArrays = *ptr; ptr++;
-        for (int ia = 0; ia < numOfArrays; ia++) {
+        bool valid = true;
+        for (int ia = 0; valid && ia < numOfArrays; ia++) {
+            if (ptr_fin - ptr < 3) {
+                valid = false;
+                break;
+            }
             ptr++;
             const int count = readUB16(ptr); ptr += 2;
-            for (int i = (std::max)(1, count); i; i--) {
+            for (int i = count; i; i--) {
+                if (ptr_fin - ptr < 2 || ptr_fin - ptr - 2 < (int)readUB16(ptr)) {
+                    valid = false;
+                    break;
+                }
                 uint32_t size = readUB16(ptr); ptr += 2;
                 m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), SC, SC + 4);
                 m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), ptr, ptr + size); ptr += size;
@@ -255,6 +269,13 @@ void TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
             for (int i = 0; i < hevcNaluLengthSize; i++) {
                 size = (size << 8) | (*ptr); ptr++;
             }
+            if (size > (size_t)(ptr_fin - ptr)) {
+                AddMessage(RGY_LOG_ERROR, _T("hevcMp42Annexb: invalid NAL unit size %u (%d bytes left).\n"), size, (int)(ptr_fin - ptr));
+                return RGY_ERR_INVALID_BINARY;
+            }
+            if (size == 0) {
+                continue;
+            }
             const int nalu_type = ((*ptr) >> 1) & 0x3f;
             vps_exist |= nalu_type == NALU_HEVC_VPS;
             sps_exist |= nalu_type == NALU_HEVC_SPS;
@@ -283,6 +304,7 @@ void TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
         }
     }
     m_hevcMp42AnnexbBuffer.clear();
+    return RGY_ERR_NONE;
 }
 
 RGY_ERR TSReplaceVideo::initVideoBsfs() {
@@ -627,7 +649,9 @@ RGY_ERR TSReplaceVideo::GetHeader() {
         }
 
         if (m_Demux.video.bUseHEVCmp42AnnexB) {
-            hevcMp42Annexb(nullptr);
+            if (auto err = hevcMp42Annexb(nullptr); err != RGY_ERR_NONE) {
+                return err;
+            }
         } else if (m_Demux.video.bsfcCtx && m_Demux.video.extradata[0] == 1) {
             if (m_Demux.video.extradataSize < m_Demux.video.bsfcCtx->par_out->extradata_size) {
                 m_Demux.video.extradata = (uint8_t *)av_realloc(m_Demux.video.extradata, m_Demux.video.bsfcCtx->par_out->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -841,7 +865,9 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
                 }
             }
             if (m_Demux.video.bUseHEVCmp42AnnexB) {
-                hevcMp42Annexb(pkt.get());
+                if (hevcMp42Annexb(pkt.get()) != RGY_ERR_NONE) {
+                    return { 1, nullptr };
+                }
             }
 
             if (m_Demux.video.parserCtx) {

@@ -157,7 +157,7 @@ public:
 protected:
     void SetExtraData(AVCodecParameters *codecParam, const uint8_t *data, uint32_t size);
     RGY_ERR GetHeader();
-    void hevcMp42Annexb(AVPacket *pkt);
+    RGY_ERR hevcMp42Annexb(AVPacket *pkt);
     RGY_ERR initVideoBsfs();
     RGY_ERR initVideoParser();
 
