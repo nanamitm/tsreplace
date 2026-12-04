@@ -30,7 +30,11 @@
 #include <thread>
 #if defined(_WIN32) || defined(_WIN64)
 #include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
+#include <filesystem>
 #include "rgy_osdep.h"
 #include "rgy_tchar.h"
 #include "rgy_util.h"
@@ -1106,6 +1110,7 @@ TSReplace::TSReplace() :
     m_tsPktSplitter(),
     m_fpTSIn(),
     m_fpTSOut(),
+    m_truncateOutput(false),
     m_fpTSOutStdioBuf(),
     m_inputAbort(false),
     m_inputError(false),
@@ -1268,6 +1273,7 @@ RGY_ERR TSReplace::close() {
         sts = RGY_ERR_UNKNOWN;
     }
     if (m_copyFileTs
+        && !m_truncateOutput
         && _tcscmp(m_fileOut.c_str(), _T("-")) != 0
         && _tcscmp(m_fileTS.c_str(), _T("-")) != 0
         && rgy_file_exists(m_fileOut.c_str())
@@ -1392,7 +1398,17 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     if (_tcscmp(m_fileOut.c_str(), _T("-")) != 0) {
         AddMessage(RGY_LOG_DEBUG, _T("Open output file \"%s\".\n"), m_fileOut.c_str());
         FILE *fptmp = nullptr;
-        if (_tfopen_s(&fptmp, m_fileOut.c_str(), _T("wb")) == 0 && fptmp != nullptr) {
+        // 置き換える映像やエンコーダの指定が誤っていても既存のファイルが失われないよう、
+        // 既存のファイルの内容は、置き換える映像が読み込めてから破棄する
+        std::error_code ec;
+        if (!rgy_path_is_windows_named_pipe(m_fileOut)
+            && std::filesystem::is_regular_file(std::filesystem::path(m_fileOut), ec)
+            && _tfopen_s(&fptmp, m_fileOut.c_str(), _T("rb+")) == 0 && fptmp != nullptr) {
+            m_truncateOutput = true;
+        } else {
+            fptmp = nullptr;
+        }
+        if (fptmp != nullptr || (_tfopen_s(&fptmp, m_fileOut.c_str(), _T("wb")) == 0 && fptmp != nullptr)) {
             m_fpTSOut = std::unique_ptr<FILE, fp_deleter>(fptmp, fp_deleter());
             // ネットワークドライブ等でも大きな単位でまとめて書き込めるよう、stdioバッファを拡大する
             m_fpTSOutStdioBuf.resize(m_outputBlockSize);
@@ -2618,6 +2634,23 @@ RGY_ERR TSReplace::initEncoder() {
     return RGY_ERR_NONE;
 }
 
+RGY_ERR TSReplace::truncateOutput() {
+    if (!m_truncateOutput) {
+        return RGY_ERR_NONE;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    const bool failed = _chsize_s(_fileno(m_fpTSOut.get()), 0) != 0;
+#else
+    const bool failed = ftruncate(fileno(m_fpTSOut.get()), 0) != 0;
+#endif //#if defined(_WIN32) || defined(_WIN64)
+    if (failed) {
+        AddMessage(RGY_LOG_ERROR, _T("Failed to overwrite output file \"%s\".\n"), m_fileOut.c_str());
+        return RGY_ERR_OUT_OF_RESOURCES;
+    }
+    m_truncateOutput = false;
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR TSReplace::restruct() {
     std::vector<uniqueRGYTSPacket> tsPackets;
 
@@ -2633,6 +2666,10 @@ RGY_ERR TSReplace::restruct() {
         if (err != RGY_ERR_NONE) {
             return err;
         }
+    }
+
+    if (auto err = truncateOutput(); err != RGY_ERR_NONE) {
+        return err;
     }
 
     // TVTestではコーデック変更時にデコーダの初期化が非同期で行われる。
