@@ -271,7 +271,7 @@ protected:
     RGY_ERR writeReplacedVideo(AVPacket *pkt);
     int64_t getOrigPtsOffset();
     void pushPESPTS(std::vector<uint8_t>& buf, const int64_t pts, const uint8_t top4bit);
-    bool isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_t size);
+    int getFirstAudLength(const bool isHEVC, const uint8_t *ptr, const int size);
     uint8_t getvideoDecCtrlEncodeFormat(const int height);
     uint8_t getAudValue(const AVPacket *pkt) const;
     std::tuple<RGY_ERR, bool, bool> checkPacket(const AVPacket *pkt);

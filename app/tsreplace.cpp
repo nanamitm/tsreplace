@@ -1898,9 +1898,13 @@ void TSReplace::pushPESPTS(std::vector<uint8_t>& buf, const int64_t pts, const u
     buf.push_back((uint8_t)(b & 0xff));
 }
 
-bool TSReplace::isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_t size) {
+// 先頭のNALがAUDの場合、スタートコードを含むその長さを返す。AUDでなければ0を返す。
+int TSReplace::getFirstAudLength(const bool isHEVC, const uint8_t *ptr, const int size) {
     static uint8_t NAL_START_CODE_3[3] = { 0x00, 0x00, 0x01 };
     static uint8_t NAL_START_CODE_4[4] = { 0x00, 0x00, 0x00, 0x01 };
+    if (size < 10) { // スタートコード + AUD + 次のスタートコードが収まらない
+        return 0;
+    }
     int pos = 0;
     if (memcmp(ptr, NAL_START_CODE_3, sizeof(NAL_START_CODE_3)) == 0) {
         pos = 3;
@@ -1908,15 +1912,15 @@ bool TSReplace::isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_
         pos = 4;
     }
     if (pos) {
-        if (isHEVC) {
-            const uint8_t nal_type = (ptr[pos] & 0x7f) >> 1;
-            return nal_type == NALU_HEVC_AUD;
-        } else {
-            const uint8_t nal_type = (ptr[pos] & 0x1f);
-            return nal_type == NALU_H264_AUD;
+        const bool isAud = (isHEVC) ? ((ptr[pos] & 0x7f) >> 1) == NALU_HEVC_AUD : (ptr[pos] & 0x1f) == NALU_H264_AUD;
+        const int len = pos + (isHEVC ? 3 : 2);
+        if (isAud
+            && (memcmp(ptr + len, NAL_START_CODE_3, sizeof(NAL_START_CODE_3)) == 0
+                || (len + (int)sizeof(NAL_START_CODE_4) <= size && memcmp(ptr + len, NAL_START_CODE_4, sizeof(NAL_START_CODE_4)) == 0))) {
+            return len;
         }
     }
-    return false;
+    return 0;
 }
 
 uint8_t TSReplace::getAudValue(const AVPacket *pkt) const {
@@ -2031,10 +2035,13 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
         }
         pes.push_back((getAudValue(avpkt) << 5) | 0x10);
     }
+    // AUDは先頭になければならないので、すでにAUDがある場合、ヘッダはその直後に追加する
+    const int orig_aud_len = (add_header_len > 0 && has_aud) ? getFirstAudLength(replaceToHEVC, avpkt->data, avpkt->size) : 0;
+    pes.insert(pes.end(), avpkt->data, avpkt->data + orig_aud_len);
     if (add_header_len > 0) {
         pes.insert(pes.end(), header, header + add_header_len);
     }
-    pes.insert(pes.end(), avpkt->data, avpkt->data + avpkt->size);
+    pes.insert(pes.end(), avpkt->data + orig_aud_len, avpkt->data + avpkt->size);
 
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
