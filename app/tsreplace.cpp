@@ -25,12 +25,18 @@
 //
 // ------------------------------------------------------------------------------------------
 
+#include <array>
+#include <climits>
 #include <memory>
 #include <vector>
 #include <thread>
 #if defined(_WIN32) || defined(_WIN64)
 #include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
+#include <filesystem>
 #include "rgy_osdep.h"
 #include "rgy_tchar.h"
 #include "rgy_util.h"
@@ -41,7 +47,15 @@
 #include "tsreplace_cli.h"
 #include "rgy_ts_preroll.h"
 
-static const TCHAR *serviceNum[] = {_T(""), _T("1st"), _T("2nd"), _T("3rd"), _T("4th"), _T("5th"), _T("6th"), _T("7th"), _T("8th"), _T("9th")};
+// サービスの並び順(1, 2, 3, ...)を表示用の文字列(1st, 2nd, 3rd, ...)にする
+static tstring serviceOrderToStr(const int order) {
+    const int tens = order % 100;
+    const auto suffix = (11 <= tens && tens <= 13) ? _T("th")
+        : (order % 10 == 1) ? _T("st")
+        : (order % 10 == 2) ? _T("nd")
+        : (order % 10 == 3) ? _T("rd") : _T("th");
+    return strsprintf(_T("%d%s"), order, suffix);
+}
 
 static const int64_t WRAP_AROUND_VALUE = (1LL << 33);
 static const int64_t WRAP_AROUND_CHECK_VALUE = ((1LL << 32) - 1);
@@ -1101,6 +1115,7 @@ TSReplace::TSReplace() :
     m_tsPktSplitter(),
     m_fpTSIn(),
     m_fpTSOut(),
+    m_truncateOutput(false),
     m_fpTSOutStdioBuf(),
     m_inputAbort(false),
     m_inputError(false),
@@ -1267,6 +1282,7 @@ RGY_ERR TSReplace::close() {
         sts = RGY_ERR_UNKNOWN;
     }
     if (m_copyFileTs
+        && !m_truncateOutput
         && _tcscmp(m_fileOut.c_str(), _T("-")) != 0
         && _tcscmp(m_fileTS.c_str(), _T("-")) != 0
         && rgy_file_exists(m_fileOut.c_str())
@@ -1372,7 +1388,7 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     AddMessage(RGY_LOG_INFO, _T("Remove TypeD: %s.\n"), m_removeTypeD ? _T("on") : _T("off"));
     if (m_selectService) {
         if (m_selectService < 0) {
-            AddMessage(RGY_LOG_INFO, _T("Target Service         : %s.\n"), serviceNum[-1 * m_selectService]);
+            AddMessage(RGY_LOG_INFO, _T("Target Service         : %s.\n"), serviceOrderToStr(-1 * m_selectService).c_str());
         } else {
             AddMessage(RGY_LOG_INFO, _T("Target Service         : %d.\n"), m_selectService);
         }
@@ -1409,7 +1425,17 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     } else if (_tcscmp(m_fileOut.c_str(), _T("-")) != 0) {
         AddMessage(RGY_LOG_DEBUG, _T("Open output file \"%s\".\n"), m_fileOut.c_str());
         FILE *fptmp = nullptr;
-        if (_tfopen_s(&fptmp, m_fileOut.c_str(), _T("wb")) == 0 && fptmp != nullptr) {
+        // 置き換える映像やエンコーダの指定が誤っていても既存のファイルが失われないよう、
+        // 既存のファイルの内容は、置き換える映像が読み込めてから破棄する
+        std::error_code ec;
+        if (!rgy_path_is_windows_named_pipe(m_fileOut)
+            && std::filesystem::is_regular_file(std::filesystem::path(m_fileOut), ec)
+            && _tfopen_s(&fptmp, m_fileOut.c_str(), _T("rb+")) == 0 && fptmp != nullptr) {
+            m_truncateOutput = true;
+        } else {
+            fptmp = nullptr;
+        }
+        if (fptmp != nullptr || (_tfopen_s(&fptmp, m_fileOut.c_str(), _T("wb")) == 0 && fptmp != nullptr)) {
             m_fpTSOut = std::unique_ptr<FILE, fp_deleter>(fptmp, fp_deleter());
             // ネットワークドライブ等でも大きな単位でまとめて書き込めるよう、stdioバッファを拡大する
             m_fpTSOutStdioBuf.resize(m_outputBlockSize);
@@ -2422,6 +2448,11 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
         AddMessage(RGY_LOG_DEBUG, _T("Only 1 service exist, remove non target service = false.\n"));
     }
 
+    if (!m_demuxer->isSelectedServiceFound()) {
+        AddMessage(RGY_LOG_WARN, _T("Service %s not found, service ID %d will be used instead.\n"),
+            (m_selectService < 0 ? serviceOrderToStr(-1 * m_selectService) : strsprintf(_T("ID %d"), m_selectService)).c_str(), service->programNumber);
+    }
+
     if (m_passthroughVideo) {
         AddMessage(RGY_LOG_INFO, _T("Target service ID %d, keep vid pid: 0x%04x (%d).\n"), service->programNumber, service->vid.stream.pid, service->vid.stream.pid);
         m_demuxer->resetPCR();
@@ -2670,6 +2701,23 @@ RGY_ERR TSReplace::initEncoder() {
     return RGY_ERR_NONE;
 }
 
+RGY_ERR TSReplace::truncateOutput() {
+    if (!m_truncateOutput) {
+        return RGY_ERR_NONE;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    const bool failed = _chsize_s(_fileno(m_fpTSOut.get()), 0) != 0;
+#else
+    const bool failed = ftruncate(fileno(m_fpTSOut.get()), 0) != 0;
+#endif //#if defined(_WIN32) || defined(_WIN64)
+    if (failed) {
+        AddMessage(RGY_LOG_ERROR, _T("Failed to overwrite output file \"%s\".\n"), m_fileOut.c_str());
+        return RGY_ERR_OUT_OF_RESOURCES;
+    }
+    m_truncateOutput = false;
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR TSReplace::restruct() {
     std::vector<uniqueRGYTSPacket> tsPackets;
 
@@ -2685,6 +2733,10 @@ RGY_ERR TSReplace::restruct() {
         if (err != RGY_ERR_NONE) {
             return err;
         }
+    }
+
+    if (auto err = truncateOutput(); err != RGY_ERR_NONE) {
+        return err;
     }
 
     // TVTestではコーデック変更時にデコーダの初期化が非同期で行われる。
@@ -3067,7 +3119,6 @@ static void show_help() {
         _T("   --replace-delay <int>        cut packets until (first timestamp + delay)\n")
         _T("   --end-at-replace-eof [<int>] stop output around replace EOF (+margin ms)\n")
         _T("   --cut-list <filename>        set cm cut list file\n")
-
         _T("   --(no-)add-aud               auto insert aud unit\n")
         _T("   --(no-)add-headers           auto insert headers\n")
         _T("   --startup-preroll <int>      MPEG-2/H.264/HEVC startup lead-in in ms (default 0)\n")
@@ -3082,6 +3133,27 @@ static void show_help() {
         _T("                                 debug, info(default), warn, error\n");
      
     _ftprintf(stdout, _T("%s\n"), str.c_str());
+}
+
+// 同じファイルを指しているかどうか (NULや/dev/null等は除く)
+static bool is_same_regular_file(const tstring& path1, const tstring& path2) {
+    if (path1.empty() || path2.empty() || path1 == _T("-") || path2 == _T("-")
+        || rgy_path_is_windows_named_pipe(path1) || rgy_path_is_windows_named_pipe(path2)) {
+        return false;
+    }
+    std::error_code ec;
+    const auto p1 = std::filesystem::path(path1);
+    const auto p2 = std::filesystem::path(path2);
+    if (std::filesystem::exists(p1, ec) || std::filesystem::exists(p2, ec)) {
+        return std::filesystem::is_regular_file(p1, ec) && rgy_path_is_same(path1, path2);
+    }
+    // どちらもまだ存在しない場合は、パスで比較する
+    const auto c1 = std::filesystem::weakly_canonical(p1, ec);
+    if (ec) {
+        return false;
+    }
+    const auto c2 = std::filesystem::weakly_canonical(p2, ec);
+    return !ec && c1 == c2;
 }
 
 int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYParamLogLevel& loglevel) {
@@ -3105,11 +3177,11 @@ int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYP
                     loglevel.set((RGYLogLevel)value, type_ret->first);
                     continue;
                 } else {
-                    _ftprintf(stderr, _T("Unknown paramter for --log-level: %s"), param_arg.c_str());
+                    _ftprintf(stderr, _T("Unknown parameter for --log-level: %s\n"), param_arg.c_str());
                     return 1;
                 }
             } else {
-                _ftprintf(stderr, _T("Unknown paramter for --log-level: %s=%s"), param_arg.c_str(), param_val.c_str());
+                _ftprintf(stderr, _T("Unknown parameter for --log-level: %s=%s\n"), param_arg.c_str(), param_val.c_str());
                 return 1;
             }
         } else {
@@ -3118,12 +3190,50 @@ int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYP
                 loglevel.set((RGYLogLevel)value, RGY_LOGT_ALL);
                 continue;
             } else {
-                _ftprintf(stderr, _T("Unknown value for --log-level: %s"), param.c_str());
+                _ftprintf(stderr, _T("Unknown value for --log-level: %s\n"), param.c_str());
                 return 1;
             }
         }
     }
     return 0;
+}
+
+// 文字列全体が数値で、範囲内の場合のみtrueを返す (suffixを指定した場合は、数値の後の文字列を返す)
+static bool parse_int_value(const TCHAR *str, const int base, const int64_t minValue, const int64_t maxValue, int64_t& value, tstring *suffix = nullptr) {
+    try {
+        size_t consumed = 0;
+        const int64_t result = std::stoll(str, &consumed, base);
+        if (result < minValue || maxValue < result || (suffix == nullptr && str[consumed] != _T('\0'))) {
+            return false;
+        }
+        if (suffix) {
+            *suffix = str + consumed;
+        }
+        value = result;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// サービスIDはそのまま、並び順(1st, 2nd, ...)は負の値にして返す
+static bool parse_service_value(const TCHAR *str, int& service) {
+    int64_t value = 0;
+    const bool hex = str[0] == _T('0') && (str[1] == _T('x') || str[1] == _T('X'));
+    if (parse_int_value(str, hex ? 16 : 10, 0, 0xffff, value)) {
+        service = (int)value;
+        return true;
+    }
+    tstring suffix;
+    if (!hex && parse_int_value(str, 10, 1, 0xffff, value, &suffix)) {
+        for (const auto order : { _T("st"), _T("nd"), _T("rd"), _T("th") }) {
+            if (_tcsicmp(suffix.c_str(), order) == 0) {
+                service = -(int)value;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 #define IS_OPTION(x) (0 == _tcscmp(option_name, _T(x)))
@@ -3189,6 +3299,13 @@ const TCHAR *cmd_short_opt_to_long(TCHAR short_opt) {
 }
 
 int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, const int argc, TSRReplaceParams& prm) {
+    for (const auto name : { _T("input"), _T("replace"), _T("output"), _T("replace-format"), _T("cut-list"), _T("start-point"),
+                             _T("replace-delay"), _T("encoder"), _T("startup-preroll"), _T("service"), _T("log"), _T("log-level") }) {
+        if (_tcscmp(option_name, name) == 0 && (i + 1 >= argc || strInput[i + 1] == nullptr)) {
+            _ftprintf(stderr, _T("Missing value for --%s\n"), option_name);
+            return 1;
+        }
+    }
     if (IS_OPTION("input")) {
         i++;
         prm.input = strInput[i];
@@ -3223,21 +3340,16 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         if (int value = get_value_from_chr(list_startpoint, strInput[i]); value != PARSE_ERROR_FLAG) {
             prm.startpoint = (TSRReplaceStartPoint)value;
         } else {
-            _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
+            _ftprintf(stderr, _T("Unknown value for --%s: \"%s\"\n"), option_name, strInput[i]);
             return 1;
         }
         return 0;
     }
     if (IS_OPTION("replace-delay")) {
         i++;
-        try {
-            prm.replaceDelay = std::stoll(strInput[i]);
-        } catch (...) {
-            _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
-            return 1;
-        }
-        if (prm.replaceDelay < 0) {
-            _ftprintf(stderr, _T("Negative value is not allowed for --%s: \"%s\""), option_name, strInput[i]);
+        // これより大きい値は、33bitのタイムスタンプでは負の値と区別できない
+        if (!parse_int_value(strInput[i], 10, 0, 0xffffffffLL, prm.replaceDelay)) {
+            _ftprintf(stderr, _T("Invalid value for --%s: \"%s\" (expected 0-4294967295 in 90kHz)\n"), option_name, strInput[i]);
             return 1;
         }
         return 0;
@@ -3247,16 +3359,12 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         // 引数が存在し、次がオプションでなければms値として解釈する
         if (i + 1 < argc && strInput[i + 1] != nullptr && strInput[i + 1][0] != _T('-')) {
             i++;
-            try {
-                prm.eofCutDelayMs = std::stoi(strInput[i]);
-            } catch (...) {
-                _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
+            int64_t value = 0;
+            if (!parse_int_value(strInput[i], 10, 0, INT_MAX, value)) {
+                _ftprintf(stderr, _T("Invalid value for --%s: \"%s\" (expected 0 or more in ms)\n"), option_name, strInput[i]);
                 return 1;
             }
-            if (prm.eofCutDelayMs < 0) {
-                _ftprintf(stderr, _T("Negative value is not allowed for --%s: \"%s\""), option_name, strInput[i]);
-                return 1;
-            }
+            prm.eofCutDelayMs = (int)value;
         }
         return 0;
     }
@@ -3277,10 +3385,6 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         return 0;
     }
     if (IS_OPTION("startup-preroll")) {
-        if (i + 1 >= argc || strInput[i + 1] == nullptr) {
-            _ftprintf(stderr, _T("Missing value for --%s\n"), option_name);
-            return 1;
-        }
         i++;
         try {
             size_t consumed = 0;
@@ -3314,26 +3418,9 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     }
     if (IS_OPTION("service")) {
         i++;
-        for (int isn = 1; isn < (int)_countof(serviceNum); isn++) {
-            if (_tcsicmp(strInput[i], serviceNum[isn]) == 0) {
-                prm.selectService = -1 * isn;
-                return 0;
-            }
-        }
-        if (strInput[i][0] == _T('0') && strInput[i][1] == _T('x')) {
-            try {
-                prm.selectService = std::stoi(strInput[i], nullptr, 16);
-            } catch (...) {
-                _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
-                return 1;
-            }
-        } else {
-            try {
-                prm.selectService = std::stoi(strInput[i]);
-            } catch (...) {
-                _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
-                return 1;
-            }
+        if (!parse_service_value(strInput[i], prm.selectService)) {
+            _ftprintf(stderr, _T("Invalid value for --%s: \"%s\" (expected service id 0-65535 or 1st, 2nd, 3rd, ...)\n"), option_name, strInput[i]);
+            return 1;
         }
         return 0;
     }
@@ -3359,11 +3446,14 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         prm.logfile = strInput[i];
         return 0;
     }
+    if (IS_OPTION("debug-cmd-parser")) { // 最初に読み取り済み
+        return 0;
+    }
     if (IS_OPTION("log-level")) { // 最初に読み取り済み
         i++;
         return 0;
     }
-    _ftprintf(stderr, _T("Unknown option: \"%s\""), option_name);
+    _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), option_name);
     return 1;
 }
 
@@ -3379,8 +3469,10 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
             break;
         }
         if (tstring(argv[iarg]) == _T("--log-level")) {
-            parse_log_level_param(argv[iarg], argv[iarg + 1], loglevel);
-            break;
+            if (parse_log_level_param(argv[iarg], argv[iarg + 1], loglevel) != 0) {
+                return 1;
+            }
+            iarg++;
         }
     }
 
@@ -3416,6 +3508,9 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
 
     bool debug_cmd_parser = false;
     for (int i = 1; i < argc; i++) {
+        if (tstring(strInput[i]) == _T("--encoder") || tstring(strInput[i]) == _T("-e")) { // --encoder以降はエンコーダのオプション
+            break;
+        }
         if (tstring(strInput[i]) == _T("--debug-cmd-parser")) {
             debug_cmd_parser = true;
             break;
@@ -3443,14 +3538,14 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
                 option_name = &strInput[i][2];
             } else if (strInput[i][2] == _T('\0')) {
                 if (nullptr == (option_name = cmd_short_opt_to_long(strInput[i][1]))) {
-                    _ftprintf(stderr, _T("Unknown option: \"%s\""), strInput[i]);
+                    _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), strInput[i]);
                     return 1;
                 }
             }
         }
 
         if (option_name == nullptr) {
-            _ftprintf(stderr, _T("Unknown option: \"%s\""), strInput[i]);
+            _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), strInput[i]);
             return 1;
         }
         if (debug_cmd_parser) {
@@ -3497,6 +3592,22 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
         && rgy_path_is_same(prm.replacefile, prm.output)) {
         _ftprintf(stderr, _T("ERROR: output and replace file cannot be the same.\n"));
         return 1;
+    }
+
+    // 出力やログを、読み込むファイルに書き込まないようにする
+    if (is_same_regular_file(prm.output, prm.cutList)) {
+        _ftprintf(stderr, _T("ERROR: output and cut list file cannot be the same.\n"));
+        return 1;
+    }
+    const std::array<std::pair<const TCHAR *, const tstring *>, 4> files = {
+        std::make_pair(_T("input"), &prm.input), std::make_pair(_T("replace"), &prm.replacefile),
+        std::make_pair(_T("output"), &prm.output), std::make_pair(_T("cut list"), &prm.cutList)
+    };
+    for (const auto& file : files) {
+        if (is_same_regular_file(prm.logfile, *file.second)) {
+            _ftprintf(stderr, _T("ERROR: log and %s file cannot be the same.\n"), file.first);
+            return 1;
+        }
     }
 
     auto log = std::make_shared<RGYLog>(prm.logfile.length() > 0 ? prm.logfile.c_str() : nullptr, loglevel);

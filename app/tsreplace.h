@@ -267,6 +267,7 @@ protected:
     EncoderType getEncoderType();
     RGY_ERR initEncoder();
     RGY_ERR readTS(std::vector<uniqueRGYTSPacket>& packetBuffer);
+    RGY_ERR truncateOutput();       // 出力先の既存のファイルの内容を破棄する
     RGY_ERR initOutputThread();     // ファイル出力用の非同期書き込みスレッドを初期化する
     RGY_ERR flushOutputBuffer();    // 蓄積した出力バッファを書き込みキューへ送る
     RGY_ERR writePacket(RGYTSPacket *pkt);
@@ -339,6 +340,7 @@ protected:
     std::unique_ptr<RGYTSPacketSplitter> m_tsPktSplitter; // ts読み込み時ののpacket分割用
     std::unique_ptr<FILE, fp_deleter> m_fpTSIn;  // 入力tsファイル
     std::unique_ptr<FILE, fp_deleter> m_fpTSOut; // 出力tsファイル
+    bool m_truncateOutput; // 出力先に既存のファイルの内容がまだ残っている
     std::vector<char> m_fpTSOutStdioBuf; // 出力ファイルのstdioバッファ (setvbuf用)
     std::atomic<bool> m_inputAbort; // 入力スレッドの終了要求
     std::atomic<bool> m_inputError; // 入力の読み込みエラーが発生した
