@@ -140,12 +140,27 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
     return ret;
 }
 
+// 引数を"で囲む。"の前と末尾の\は、そのまま渡すと"のエスケープとして解釈されるので2倍にする。
+static tstring quoteArgument(const tstring& arg) {
+    tstring quoted = _T("\"");
+    size_t backslashes = 0;
+    for (const auto c : arg) {
+        if (c == _T('\\')) {
+            backslashes++;
+            continue;
+        }
+        quoted.append((c == _T('"')) ? backslashes * 2 + 1 : backslashes, _T('\\'));
+        backslashes = 0;
+        quoted += c;
+    }
+    quoted.append(backslashes * 2, _T('\\'));
+    return quoted + _T("\"");
+}
+
 int RGYPipeProcessWin::run(const std::vector<tstring>& args, const TCHAR *exedir, uint32_t priority, bool hidden, bool minimized) {
     tstring cmd_line;
-    for (auto arg : args) {
-        if (!arg.empty()) {
-            cmd_line += _T("\"") + tstring(arg) + _T("\" ");
-        }
+    for (const auto& arg : args) {
+        cmd_line += quoteArgument(arg) + _T(" ");
     }
     return run(cmd_line, exedir, priority, hidden, minimized);
 }
