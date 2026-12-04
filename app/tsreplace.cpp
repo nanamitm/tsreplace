@@ -26,6 +26,7 @@
 // ------------------------------------------------------------------------------------------
 
 #include <array>
+#include <climits>
 #include <memory>
 #include <vector>
 #include <thread>
@@ -3253,14 +3254,9 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     }
     if (IS_OPTION("replace-delay")) {
         i++;
-        try {
-            prm.replaceDelay = std::stoll(strInput[i]);
-        } catch (...) {
-            _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
-            return 1;
-        }
-        if (prm.replaceDelay < 0) {
-            _ftprintf(stderr, _T("Negative value is not allowed for --%s: \"%s\""), option_name, strInput[i]);
+        // これより大きい値は、33bitのタイムスタンプでは負の値と区別できない
+        if (!parse_int_value(strInput[i], 10, 0, 0xffffffffLL, prm.replaceDelay)) {
+            _ftprintf(stderr, _T("Invalid value for --%s: \"%s\" (expected 0-4294967295 in 90kHz)\n"), option_name, strInput[i]);
             return 1;
         }
         return 0;
@@ -3270,16 +3266,12 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         // 引数が存在し、次がオプションでなければms値として解釈する
         if (i + 1 < argc && strInput[i + 1] != nullptr && strInput[i + 1][0] != _T('-')) {
             i++;
-            try {
-                prm.eofCutDelayMs = std::stoi(strInput[i]);
-            } catch (...) {
-                _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
+            int64_t value = 0;
+            if (!parse_int_value(strInput[i], 10, 0, INT_MAX, value)) {
+                _ftprintf(stderr, _T("Invalid value for --%s: \"%s\" (expected 0 or more in ms)\n"), option_name, strInput[i]);
                 return 1;
             }
-            if (prm.eofCutDelayMs < 0) {
-                _ftprintf(stderr, _T("Negative value is not allowed for --%s: \"%s\""), option_name, strInput[i]);
-                return 1;
-            }
+            prm.eofCutDelayMs = (int)value;
         }
         return 0;
     }
