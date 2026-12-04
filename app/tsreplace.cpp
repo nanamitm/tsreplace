@@ -814,7 +814,7 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        const auto stream_media_type = m_Demux.format.formatCtx->streams[m_Demux.video.index]->codecpar->codec_type;
+        const auto stream_media_type = m_Demux.format.formatCtx->streams[pkt->stream_index]->codecpar->codec_type;
         if (m_firstPTSVideoAudioStreams == TIMESTAMP_INVALID_VALUE
             && pkt->pts != AV_NOPTS_VALUE
             && (stream_media_type == AVMEDIA_TYPE_VIDEO || stream_media_type == AVMEDIA_TYPE_AUDIO)) {
