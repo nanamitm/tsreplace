@@ -227,6 +227,34 @@ static bool testSharedPMTPid() {
     return true;
 }
 
+static bool testPMTSectionCompletion() {
+    RGYTSDemuxer demuxer;
+    demuxer.init(nullptr, 101);
+    const auto pat = makePAT(0, {{0x1f0, 101}, {0x1f0, 102}});
+    demuxer.parse(&pat);
+
+    std::vector<uint8_t> body = {0xe1, 0x11, 0xf0, 202, 0x80, 200};
+    body.resize(body.size() + 200, 0);
+    const std::vector<uint8_t> video = {0x02, 0xe1, 0x11, 0xf0, 0};
+    body.insert(body.end(), video.begin(), video.end());
+    const auto large = makeSection(2, 101, 1, body);
+    const auto second = makePMT(0x1f0, 102, 0x121);
+    auto begin = makePSIPacket(0x1f0, 15, {large.begin(), large.begin() + 183});
+    if (!std::get<1>(demuxer.parse(&begin)).completedPMTs.empty()) return false;
+
+    // The pointer field ends the first PMT before a second PMT starts in the same payload.
+    std::vector<uint8_t> sections(large.begin() + 183, large.end());
+    const auto pointer = static_cast<uint8_t>(sections.size());
+    const auto secondSize = 3 + second.packet[7];
+    sections.insert(sections.end(), second.packet.begin() + 5, second.packet.begin() + 5 + secondSize);
+    auto finish = makePSIPacket(0x1f0, 0, sections);
+    finish.packet[4] = pointer;
+    const auto result = demuxer.parse(&finish);
+    const auto& completed = std::get<1>(result).completedPMTs;
+    return completed.size() == 2 && read16(completed[0]->data + 3) == 101
+        && read16(completed[1]->data + 3) == 102 && demuxer.selectedPMT() == completed[0].get();
+}
+
 static bool testMalformedPMT() {
     const std::vector<std::vector<uint8_t>> invalidBodies = {
         {0xe1, 0x22, 0xf4, 0x00}, // program_info_length exceeds the section
@@ -369,6 +397,7 @@ int main() {
     if (!testMultiSectionPAT()) { std::fprintf(stderr, "Multi-section PAT selection failed\n"); return 1; }
     if (!testMalformedPMT()) { std::fprintf(stderr, "Malformed PMT replaced valid state\n"); return 1; }
     if (!testPMTProgramNumber()) { std::fprintf(stderr, "PMT service mismatch\n"); return 1; }
+    if (!testPMTSectionCompletion()) { std::fprintf(stderr, "PMT section completion was lost\n"); return 1; }
     if (!testSharedPMTPid()) { std::fprintf(stderr, "Shared PMT PID selected the wrong service\n"); return 1; }
     if (!testUnusablePAT()) return 1;
     if (!testTargetServiceChange()) return 1;

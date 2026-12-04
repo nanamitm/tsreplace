@@ -109,7 +109,6 @@ RGYTSDemuxResult::RGYTSDemuxResult() :
 RGYTSDemuxProgram::RGYTSDemuxProgram() :
     pmt_pid(),
     service(),
-    pmtPsi(),
     lastValidPmt() {
 
 }
@@ -124,6 +123,7 @@ RGYTSDemuxer::RGYTSDemuxer() :
     m_log(),
     m_pat(),
     m_patPsi(),
+    m_pmtAssemblies(),
     m_programs(),
     m_retiredProgram(),
     m_targetService(nullptr),
@@ -141,56 +141,6 @@ RGY_ERR RGYTSDemuxer::init(std::shared_ptr<RGYLog> log, int selectService) {
     return RGY_ERR_NONE;
 }
 
-
-int RGYTSDemuxer::parsePSI(RGYTS_PSI *psi, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter) {
-    int copy_pos = 0;
-    int copy_size = payloadSize;
-    int done = 1;
-    if (unitStart) {
-        if (payloadSize < 1) {
-            psi->continuity_counter = psi->data_count = psi->version_number = 0;
-            return 1;
-        }
-        int pointer = payload[0];
-        psi->continuity_counter = (psi->continuity_counter + 1) & 0x2f;
-        if (pointer > 0 && psi->continuity_counter == (0x20 | counter)) {
-            copy_pos = 1;
-            copy_size = pointer;
-            // Call the function again
-            done = 0;
-        } else {
-            psi->continuity_counter = 0x20 | counter;
-            psi->data_count = psi->version_number = 0;
-            copy_pos = 1 + pointer;
-            copy_size -= copy_pos;
-        }
-    } else {
-        psi->continuity_counter = (psi->continuity_counter + 1) & 0x2f;
-        if (psi->continuity_counter != (0x20 | counter)) {
-            psi->continuity_counter = psi->data_count = psi->version_number = 0;
-            return 1;
-        }
-    }
-    if (copy_size > 0 && copy_pos + copy_size <= payloadSize) {
-        copy_size = std::min(copy_size, (int)(sizeof(psi->data)) - psi->data_count);
-        std::copy(payload + copy_pos, payload + copy_pos + copy_size, psi->data + psi->data_count);
-        psi->data_count += copy_size;
-    }
-
-    // If psi->version_number != 0, these fields are valid.
-    if (psi->data_count >= 3) {
-        int section_length = ((psi->data[1] & 0x03) << 8) | psi->data[2];
-        if (psi->data_count >= 3 + section_length &&
-            calc_crc32(psi->data, 3 + section_length) == 0 &&
-            section_length >= 3) {
-            psi->table_id = psi->data[0];
-            psi->section_length = section_length;
-            psi->version_number = 0x20 | ((psi->data[5] >> 1) & 0x1f);
-            psi->current_next_indicator = psi->data[5] & 0x01;
-        }
-    }
-    return done;
-}
 
 std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePATSection(const uint8_t *data, int size) {
     if (size < 12 || data[0] != 0 || (data[1] & 0xf0) != 0xb0
@@ -225,16 +175,15 @@ std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePATSection(const uint8_t *data, in
     return pat;
 }
 
-std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePAT(const uint8_t *payload, int payloadSize, int unitStart, int counter) {
-    if (!payload || payloadSize <= 0) return nullptr;
-    auto& psi = m_patPsi;
+template <typename OnSection>
+static void assemblePSI(RGYTS_PSI& psi, const uint8_t *payload, int payloadSize, int unitStart, int counter, OnSection onSection) {
+    if (!payload || payloadSize <= 0) return;
     const int previous = psi.continuity_counter;
     psi.continuity_counter = 0x20 | counter;
     if (previous != (0x20 | ((counter + 15) & 15))) {
-        if (!unitStart && previous == psi.continuity_counter) return nullptr;
+        if (!unitStart && previous == psi.continuity_counter) return;
         psi.data_count = 0;
     }
-    std::unique_ptr<RGYTS_PAT> pat;
     // Consume one section, preserving any incomplete bytes for the next packet.
     const auto consume = [&](const uint8_t *&ptr, const uint8_t *end) {
         while (ptr < end) {
@@ -249,7 +198,7 @@ std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePAT(const uint8_t *payload, int pa
             ptr += count;
             psi.data_count += count;
             if (length > 3 && psi.data_count == length) {
-                if (auto complete = parsePATSection(psi.data, length)) pat = std::move(complete);
+                onSection(psi, length);
                 psi.data_count = 0;
                 return true;
             }
@@ -265,23 +214,29 @@ std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePAT(const uint8_t *payload, int pa
     const auto end = payload + payloadSize;
     if (!unitStart) {
         if (psi.data_count) consume(payload, end);
-        return pat;
+        return;
     }
     const int pointer = *payload++;
     if (pointer > end - payload) {
         psi.data_count = 0;
-        return nullptr;
+        return;
     }
     const auto first = payload + pointer;
     if (psi.data_count) consume(payload, first);
     psi.data_count = 0;
     payload = first;
     while (payload < end && *payload != 0xff && consume(payload, end)) {}
+}
+
+std::unique_ptr<RGYTS_PAT> RGYTSDemuxer::parsePAT(const uint8_t *payload, int payloadSize, int unitStart, int counter) {
+    std::unique_ptr<RGYTS_PAT> pat;
+    assemblePSI(m_patPsi, payload, payloadSize, unitStart, counter, [&](const RGYTS_PSI& psi, int length) {
+        if (auto complete = parsePATSection(psi.data, length)) pat = std::move(complete);
+    });
     return pat;
 }
 
-bool RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program) {
-    auto psi = &program->pmtPsi;
+bool RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const RGYTS_PSI *psi) {
     if (psi->section_length < 13) return false;
     const uint8_t *table = psi->data;
     const int tableLen = 3 + psi->section_length - 4;
@@ -434,17 +389,6 @@ bool RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program) {
     return true;
 }
 
-void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter) {
-    for (int done = 0; !done; ) {
-        done = parsePSI(&program->pmtPsi, payload, payloadSize, unitStart, counter);
-        AddMessage(RGY_LOG_DEBUG, _T("PMT section length %d, version_number %d\n"), program->pmtPsi.section_length, program->pmtPsi.version_number);
-        if (program->pmtPsi.version_number && program->pmtPsi.table_id == 2 && program->pmtPsi.current_next_indicator
-            && read16(program->pmtPsi.data + 3) == program->pmt_pid.program_number && parsePMT(program)) {
-            program->lastValidPmt = std::make_unique<RGYTS_PSI>(program->pmtPsi);
-        }
-    }
-}
-
 int64_t RGYTSDemuxer::parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet) {
     int64_t pcr = TIMESTAMP_INVALID_VALUE;
     if (packetHeader.adaptation & 2) {
@@ -549,9 +493,7 @@ void RGYTSDemuxer::resetPCR() {
 void RGYTSDemuxer::resetPSICache() {
     m_patPsi.reset();
     m_patAssembly = {};
-    for (auto& program : m_programs) {
-        program->pmtPsi.reset();
-    }
+    m_pmtAssemblies.clear();
 }
 
 bool RGYTSDemuxer::isPIDTargetService(const int pid) const {
@@ -592,6 +534,13 @@ bool RGYTSDemuxer::isSelectedServiceFound() const {
 
 const RGYTS_PMT_PID *RGYTSDemuxer::selectServiceID() {
     return selectServiceID(m_selectServiceID);
+}
+
+const RGYTS_PSI *RGYTSDemuxer::selectedPMT() {
+    const auto selected = selectServiceID();
+    if (!selected) return nullptr;
+    const auto program = selectProgramFromPMTPID(selected->pmt_pid, selected->program_number);
+    return program ? program->lastValidPmt.get() : nullptr;
 }
 
 const RGYTS_PMT_PID *RGYTSDemuxer::selectServiceID(const int serviceID) {
@@ -713,48 +662,46 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         result.type = RGYTSPacketType::PAT;
         return { RGY_ERR_NONE, std::move(result) };
     }
-    // PMT
+    // A PID can carry PMT sections for several programs.
     if (m_pat) {
-        // 複数のサービスが同じPMT PIDを共有することがある。
-        // 各サービスがすべてのパケットでセクションを組み立て、自分のprogram_numberのPMTだけを受け付ける。
-        RGYTSDemuxProgram *firstProgram = nullptr;
-        RGYTSDemuxProgram *sectionProgram = nullptr;
-        const auto target = selectServiceID();
-        for (const auto& pmt : m_pat->pmt) {
-            if (packetHeader.PID != pmt.pmt_pid) {
-                continue;
+        const auto pid = packetHeader.PID;
+        const auto first = std::find_if(m_pat->pmt.begin(), m_pat->pmt.end(), [pid](const auto& entry) {
+            return entry.program_number != 0 && entry.pmt_pid == pid;
+        });
+        if (first != m_pat->pmt.end()) {
+            assemblePSI(m_pmtAssemblies[pid], pkt->payload(), packetHeader.payloadSize,
+                packetHeader.PayloadStartFlag, packetHeader.Counter, [&](RGYTS_PSI& psi, int length) {
+                    if (length < 16 || psi.data[0] != 2 || (psi.data[1] & 0xf0) != 0xb0
+                        || !(psi.data[5] & 1) || calc_crc32(psi.data, length) != 0) {
+                        return;
+                    }
+                    auto program = selectProgramFromPMTPID(pid, read16(psi.data + 3));
+                    if (!program) return;
+                    psi.table_id = psi.data[0];
+                    psi.section_length = length - 3;
+                    psi.version_number = 0x20 | ((psi.data[5] >> 1) & 0x1f);
+                    psi.current_next_indicator = 1;
+                    if (parsePMT(program, &psi)) {
+                        program->lastValidPmt = std::make_shared<RGYTS_PSI>(psi);
+                        result.completedPMTs.push_back(program->lastValidPmt);
+                    }
+                });
+            const auto target = selectServiceID();
+            if (target && target->pmt_pid == pid) {
+                const auto program = selectProgramFromPMTPID(pid, target->program_number);
+                if (program && program->lastValidPmt) {
+                    m_targetService = &program->service;
+                    m_retiredProgram.reset();
+                }
             }
-            auto program = selectProgramFromPMTPID(pmt.pmt_pid, pmt.program_number);
-            if (!program) {
-                // なければ新しく作って追加する
-                m_programs.push_back(std::make_unique<RGYTSDemuxProgram>());
-                program = m_programs.back().get();
-                program->pmt_pid = pmt;
-            }
-            parsePMT(program, pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
-            if (!firstProgram) {
-                firstProgram = program;
-            }
-            const auto& psi = program->pmtPsi;
-            if (!sectionProgram && psi.version_number && psi.table_id == 2
-                && read16(psi.data + 3) == program->pmt_pid.program_number) {
-                sectionProgram = program;
-            }
-            // 対象のserviceであるかを確認する
-            if (program->lastValidPmt && target
-                && target->pmt_pid == pmt.pmt_pid && target->program_number == pmt.program_number) {
-                m_targetService = &program->service;
-                m_retiredProgram.reset();
-            }
-        }
-        if (firstProgram) {
-            // 結果は、このパケットで組み立てたPMTが属するサービスのものを返す
-            const auto program = sectionProgram ? sectionProgram : firstProgram;
             result.type = RGYTSPacketType::PMT;
-            if (program->lastValidPmt) {
-                result.psi = std::make_unique<RGYTS_PSI>(*program->lastValidPmt);
+            if (!result.completedPMTs.empty()) {
+                result.psi = result.completedPMTs.back();
+                result.programNumber = read16(result.psi->data + 3);
+            } else if (const auto program = selectProgramFromPMTPID(pid, first->program_number)) {
+                result.psi = program->lastValidPmt;
+                result.programNumber = first->program_number;
             }
-            result.programNumber = program->pmt_pid.program_number;
             return { RGY_ERR_NONE, std::move(result) };
         }
     }
