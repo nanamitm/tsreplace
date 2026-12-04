@@ -281,13 +281,14 @@ void RGYLog::init(const TCHAR *pLogFile, const RGYParamLogLevel& log_level) {
             fprintf(stderr, "failed to open log file, log writing disabled.\n");
             pLogFile = nullptr;
         } else {
+            bool newHtml = false;
             if (check_ext(pLogFile, { ".html", ".htm" })) {
                 _fseeki64(fp, 0, SEEK_SET);
                 char buffer[1024] = { 0 };
                 size_t file_read = fread(buffer, 1, sizeof(buffer)-1, fp);
                 if (file_read == 0) {
                     m_bHtml = true;
-                    writeHtmlHeader();
+                    newHtml = true;
                 } else {
                     std::transform(buffer, buffer + file_read, buffer, [](char in) -> char {return (char)tolower(in); });
                     if (strstr(buffer, "doctype") && strstr(buffer, "html")) {
@@ -296,13 +297,16 @@ void RGYLog::init(const TCHAR *pLogFile, const RGYParamLogLevel& log_level) {
                 }
             }
             fclose(fp);
+            if (newHtml) {
+                writeHtmlHeader(); // Windowsでは同じファイルを二重に開けないので、閉じてから書き込む
+            }
         }
     }
 };
 
 void RGYLog::writeHtmlHeader() {
     FILE *fp = NULL;
-    if (_tfopen_s(&fp, m_pStrLog.c_str(), _T("wb"))) {
+    if (_tfopen_s(&fp, m_pStrLog.c_str(), _T("wb")) == 0 && fp != NULL) {
         std::wstring header =
             L"<!DOCTYPE html>\n"
             L"<html lang = \"ja\">\n"
