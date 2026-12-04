@@ -31,25 +31,42 @@ bool tsPacketWriteOPCRBase(uint8_t *pkt188, int64_t opcrBase);
 bool tsPacketRewritePESTimestamps(uint8_t *pkt188, size_t size, int64_t pts, int64_t dts);
 // 対象サービス内で PES 単位のカットを行う PID かを判定する。
 bool tsrIsPESCutTargetPID(uint16_t packetPid, int aud0Pid, int aud1Pid, int captionPid, int superimposePid);
+// PESと同じPIDで送られてきたPCR/OPCRを、PCRだけのパケットとして取り出す。
+// 取り出した後のpkt188には、PCR/OPCRは残らない。PCRがなければfalseを返す。
+bool tsrExtractPCRPacket(uint8_t *pkt188, std::vector<uint8_t>& pcrPacket);
 // PES に PTS がなければ、直近の source clock をカット判定に使う。
 int64_t tsrPESCutReferenceTimestamp(int64_t pts, int64_t sourceClock);
 
-struct TSRADTSChainState {
-    size_t frameRemaining = 0;
-    std::vector<uint8_t> headerPrefix;
+// ADTSストリームを分割した、カットの判定単位。次の単位の開始位置までを一つのまとまりとして扱う。
+struct TSRADTSUnit {
+    size_t offset;   // payload内の開始位置
+    bool frameStart; // ここからフレームが始まる。falseなら直前のPESから続くフレームの残り
+    int64_t pts;     // フレームのPTS (不明ならTIMESTAMP_INVALID_VALUE)
+};
 
+// PESをまたぐADTSフレームの並びを追跡し、フレームごとの開始位置とPTSを求める。
+// カットする区間も含めて、すべてのPESを順に渡すこと。
+class TSRADTSParser {
+public:
+    // ptsはPESのPTSで、そのPES内で最初に始まるフレームに対応する。
+    std::vector<TSRADTSUnit> parse(const uint8_t *payload, size_t size, int64_t pts);
+    // 最後の単位のフレームが途中で終わっているか
+    bool frameIncomplete() const { return m_frameRemaining > 0 || !m_headerPrefix.empty(); }
     void reset();
+
+private:
+    bool findSync(const uint8_t *payload, size_t size, size_t& pos);
+    void startFrame(const uint8_t *header, bool continuous);
+
+    bool m_synced = false;
+    size_t m_frameRemaining = 0;         // 直前のフレームの、まだ受け取っていないサイズ
+    std::vector<uint8_t> m_headerPrefix; // PESの終わりで分断されたヘッダ
+    int64_t m_framePTS = TIMESTAMP_INVALID_VALUE;
+    int64_t m_nextPTS = TIMESTAMP_INVALID_VALUE;
+    std::vector<uint8_t> m_fixedHeader;  // フレーム間で変わらないヘッダの先頭28bit。同期の復帰に使う
+    int m_syncFailures = 0;
 };
 
-struct TSRADTSWalkResult {
-    bool valid;
-    size_t lastCompleteOffset;
-};
-
-// PES をまたぐ ADTS フレーム列を追跡し、この payload 内で最後に完結した位置を返す。
-TSRADTSWalkResult tsrWalkADTSPayload(const uint8_t *payload, size_t size, TSRADTSChainState& state);
-// 孤児フレーム断片を飛ばすため、最初の有効な ADTS syncword を探す。
-bool tsrFindADTSSync(const uint8_t *payload, size_t size, size_t& offset);
 // PES header と ES payload を 188 byte TS packet へ再パケット化する。
 bool tsrPacketizePES(uint16_t pid, const std::vector<uint8_t>& pesHeader,
     const std::vector<uint8_t>& esPayload, std::vector<std::vector<uint8_t>>& packets);
@@ -91,6 +108,21 @@ private:
     int64_t m_headTrimPTS;
     int64_t m_tailTrimPTS;
     mutable size_t m_cachedRange;
+};
+
+// 対象サービスのPCRとPTSから、現在の時刻を求める。
+// 壊れた時刻が1つあるだけでトリムの位置に達したと判断しないよう、離れた時刻は次の値で確認してから採用する。
+class TSRSourceClock {
+public:
+    // ptsを採用できる場合にtrueを返す
+    bool update(uint16_t pid, int64_t pts, int64_t pcr);
+    int64_t timestamp() const { return m_timestamp; }
+
+private:
+    int64_t m_timestamp = TIMESTAMP_INVALID_VALUE;
+    int64_t m_pcr = TIMESTAMP_INVALID_VALUE;
+    int64_t m_pendingPCR = TIMESTAMP_INVALID_VALUE;
+    std::unordered_map<uint16_t, int64_t> m_pendingPTS;
 };
 
 class TSRContinuityRewriter {

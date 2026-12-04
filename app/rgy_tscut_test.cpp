@@ -470,6 +470,51 @@ void testPESCutSelection() {
         "PTS と source clock がともに未確定なら判定時刻も未確定にする");
 }
 
+void testSourceClock() {
+    constexpr auto NONE = TIMESTAMP_INVALID_VALUE;
+    constexpr int64_t SECOND = 90000, HOUR = SECOND * 3600, WRAP = int64_t{ 1 } << 33;
+    TSRSourceClock clock;
+    expect(clock.update(1, 5000, NONE) && clock.timestamp() == 5000, "PCRより前のPTSを採用する");
+    expect(!clock.update(2, NONE, 1000) && clock.timestamp() == 1000, "PTSがなければPCRを現在の時刻にする");
+    expect(clock.update(1, 1000 + SECOND, NONE) && clock.timestamp() == 1000 + SECOND, "PCRに近いPTSを採用する");
+    expect(!clock.update(1, HOUR, NONE) && clock.timestamp() == 1000, "PCRから離れたPTSは採用しない");
+    expect(clock.update(1, 1000 + SECOND, NONE) && !clock.update(1, HOUR, NONE), "正しいPTSをはさんだら、確認をやり直す");
+    expect(!clock.update(3, HOUR + 1, NONE), "PTSはPIDごとに確認する");
+    expect(clock.update(1, HOUR + 3003, NONE) && clock.timestamp() == HOUR + 3003, "離れたPTSが続けば採用する");
+
+    expect(!clock.update(2, NONE, HOUR) && clock.timestamp() == 1000, "離れたPCRは採用しない");
+    clock.update(2, NONE, 4000);
+    expect(clock.timestamp() == 4000, "壊れたPCRの後も、元のPCRを採用する");
+    clock.update(2, NONE, HOUR);
+    clock.update(2, NONE, HOUR + 3000);
+    expect(clock.timestamp() == HOUR + 3000, "PCRが不連続になった後は、新しいPCRを採用する");
+
+    TSRSourceClock wrap;
+    wrap.update(2, NONE, WRAP - 1000);
+    expect(wrap.update(1, 2000, NONE) && wrap.timestamp() == 2000, "wrapをまたぐPTSを採用する");
+    wrap.update(2, NONE, 500);
+    expect(wrap.timestamp() == 500, "wrapしたPCRを採用する");
+}
+
+void testExtractPCR() {
+    auto packet = makeTSPacket(0x0110, 0x03, 5);
+    packet[1] |= 0x40;
+    packet[4] = 30;
+    packet[5] = 0xd8; // discontinuity, random_access, PCR, OPCR
+    const auto original = packet;
+    expect(tsPacketWritePCRBase(packet.data(), 0x123456789LL) && tsPacketWriteOPCRBase(packet.data(), 0x1ffffffffLL), "PCRとOPCRを書き込む");
+    std::vector<uint8_t> pcr;
+    expect(tsrExtractPCRPacket(packet.data(), pcr) && pcr.size() == 188, "PESと同じパケットのPCRを取り出す");
+    expect(pcr[0] == 0x47 && pcr[1] == 0x01 && pcr[2] == 0x10 && pcr[3] == 0x25 && pcr[4] == 183,
+        "取り出したPCRは、ペイロードのないパケットになる");
+    expect(tsPacketReadPCRBase(pcr.data()) == 0x123456789LL && tsPacketReadOPCRBase(pcr.data()) == 0x1ffffffffLL,
+        "取り出したPCRとOPCRの値を保持する");
+    expect(tsPacketReadPCRBase(packet.data()) < 0 && tsPacketReadOPCRBase(packet.data()) < 0 && packet[5] == 0x40
+        && packet[4] == original[4] && std::equal(packet.begin() + 5 + packet[4], packet.end(), original.begin() + 5 + packet[4]),
+        "元のパケットからPCRだけを取り除き、ペイロードを変更しない");
+    expect(!tsrExtractPCRPacket(packet.data(), pcr), "PCRのないパケットは変更しない");
+}
+
 std::vector<uint8_t> makeADTSFrame(size_t frameLength, uint8_t fill) {
     std::vector<uint8_t> frame(frameLength, fill);
     frame[0] = 0xff;
@@ -482,71 +527,71 @@ std::vector<uint8_t> makeADTSFrame(size_t frameLength, uint8_t fill) {
     return frame;
 }
 
-void testADTSBoundaryHelpers() {
+std::vector<uint8_t> joinFrames(const std::vector<std::vector<uint8_t>>& frames) {
+    std::vector<uint8_t> data;
+    for (const auto& frame : frames) {
+        data.insert(data.end(), frame.begin(), frame.end());
+    }
+    return data;
+}
+
+bool unitsEqual(const std::vector<TSRADTSUnit>& units, const std::vector<TSRADTSUnit>& expected) {
+    return std::equal(units.begin(), units.end(), expected.begin(), expected.end(), [](const auto& a, const auto& b) {
+        return a.offset == b.offset && a.frameStart == b.frameStart && a.pts == b.pts;
+    });
+}
+
+void testADTSParser() {
+    constexpr auto NO_PTS = TIMESTAMP_INVALID_VALUE;
+    constexpr int64_t FRAME = 1920; // 48kHz
     const auto frame20 = makeADTSFrame(20, 0x11);
     const auto frame15 = makeADTSFrame(15, 0x22);
+    const auto data = joinFrames({ frame20, frame15, frame20, frame15 }); // 0, 20, 35, 55, 70
+
+    TSRADTSParser parser;
+    expect(unitsEqual(parser.parse(data.data(), data.size(), 1000),
+        { { 0, true, 1000 }, { 20, true, 1000 + FRAME }, { 35, true, 1000 + FRAME * 2 }, { 55, true, 1000 + FRAME * 3 } })
+        && !parser.frameIncomplete(), "PES内の全フレームの位置とPTSを求める");
+
+    parser.reset();
+    expect(unitsEqual(parser.parse(data.data(), 30, 1000), { { 0, true, 1000 }, { 20, true, 1000 + FRAME } })
+        && parser.frameIncomplete(), "PESの終わりで途切れたフレームを検出する");
+    expect(unitsEqual(parser.parse(data.data() + 30, 2, NO_PTS), { { 0, false, NO_PTS } }),
+        "PTSのないPESを、直前のフレームの続きとして扱う");
+    expect(unitsEqual(parser.parse(data.data() + 32, 5, 5000), { { 0, false, NO_PTS }, { 3, true, 5000 } }),
+        "PESのPTSを、そのPESで最初に始まるフレームに対応させる");
+    expect(unitsEqual(parser.parse(data.data() + 37, 2, NO_PTS), { { 0, false, NO_PTS } })
+        && unitsEqual(parser.parse(data.data() + 39, 31, NO_PTS), { { 0, false, NO_PTS }, { 16, true, 5000 + FRAME } })
+        && !parser.frameIncomplete(), "3つのPESに分かれたADTSヘッダを復元する");
+
+    parser.reset();
+    expect(unitsEqual(parser.parse(data.data(), data.size(), (int64_t{ 1 } << 33) - FRAME),
+        { { 0, true, (int64_t{ 1 } << 33) - FRAME }, { 20, true, 0 }, { 35, true, FRAME }, { 55, true, FRAME * 2 } }),
+        "フレームのPTSを33bitでwrapする");
 
     auto pceFrame = makeADTSFrame(384, 0x33);
     pceFrame[1] = 0xf0; // CRCあり
     pceFrame[2] &= 0xfe;
     pceFrame[3] &= 0x3f; // channel_configuration=0(PCEで指定)
-    TSRADTSChainState pceChain;
-    const auto pce = tsrWalkADTSPayload(pceFrame.data(), pceFrame.size(), pceChain);
-    expect(pce.valid && pce.lastCompleteOffset == pceFrame.size()
-        && pceChain.frameRemaining == 0,
-        "PCEでチャンネル構成を指定するADTS frameを処理できる");
+    parser.reset();
+    const auto pceData = joinFrames({ pceFrame, pceFrame });
+    expect(parser.parse(pceData.data(), pceData.size(), 0).size() == 2, "PCEでチャンネル構成を指定するADTS frameを処理できる");
 
-    TSRADTSChainState chain;
-    const auto first = tsrWalkADTSPayload(frame20.data(), 12, chain);
-    expect(first.valid && first.lastCompleteOffset == 0 && chain.frameRemaining == 8,
-        "PES をまたぐ ADTS frame の残りを保持する");
-    std::vector<uint8_t> secondPayload(frame20.begin() + 12, frame20.end());
-    secondPayload.insert(secondPayload.end(), frame15.begin(), frame15.end());
-    const auto second = tsrWalkADTSPayload(secondPayload.data(), secondPayload.size(), chain);
-    expect(second.valid && second.lastCompleteOffset == secondPayload.size()
-        && chain.frameRemaining == 0 && chain.headerPrefix.empty(),
-        "次 PES で継続 frame と後続 frame を完結できる");
+    // 音声データの中にある偽のヘッダ。次のヘッダがpayloadの外になる長さにして、確認できないようにする。
+    auto falseHeader = makeADTSFrame(5000, 0x44);
+    falseHeader[2] = 0x50; // 直前までとは違う形式
+    falseHeader.resize(8);
+    const auto damaged = joinFrames({ falseHeader, frame20, frame15 });
+    parser.reset();
+    parser.parse(data.data(), 65, 0); // 続きの5byteと次のPESの先頭が欠落した
+    const auto resync = parser.parse(damaged.data() + 1, damaged.size() - 1, 9000);
+    expect(unitsEqual(resync, { { 0, false, NO_PTS }, { 7, true, 9000 }, { 27, true, 9000 + FRAME } }),
+        "データが欠落した後は、偽のヘッダを避けて次のフレームから再開する");
 
-    chain.reset();
-    const auto prefixFrame = makeADTSFrame(11, 0x33);
-    const auto followingFrame = makeADTSFrame(13, 0x44);
-    std::vector<uint8_t> headerSplitFirst = prefixFrame;
-    headerSplitFirst.insert(headerSplitFirst.end(), followingFrame.begin(), followingFrame.begin() + 3);
-    const auto headerFirst = tsrWalkADTSPayload(headerSplitFirst.data(), headerSplitFirst.size(), chain);
-    expect(headerFirst.valid && headerFirst.lastCompleteOffset == prefixFrame.size()
-        && chain.headerPrefix.size() == 3,
-        "PES 末尾に分割された ADTS header を保持する");
-    const auto headerSecond = tsrWalkADTSPayload(followingFrame.data() + 3, followingFrame.size() - 3, chain);
-    expect(headerSecond.valid && headerSecond.lastCompleteOffset == followingFrame.size() - 3
-        && chain.headerPrefix.empty() && chain.frameRemaining == 0,
-        "次 PES で分割 ADTS header を復元して frame を完結する");
-
-    chain.reset();
-    std::vector<uint8_t> truncatePayload = frame15;
-    truncatePayload.insert(truncatePayload.end(), frame20.begin(), frame20.begin() + 5);
-    const auto truncate = tsrWalkADTSPayload(truncatePayload.data(), truncatePayload.size(), chain);
-    expect(truncate.valid && truncate.lastCompleteOffset == frame15.size(),
-        "末尾の不完全 frame より前の truncate 位置を返す");
-
-    std::vector<uint8_t> orphan = { 0x12, 0x34, 0x56, 0x78 };
-    orphan.insert(orphan.end(), frame15.begin(), frame15.end());
-    size_t syncOffset = 0;
-    expect(tsrFindADTSSync(orphan.data(), orphan.size(), syncOffset) && syncOffset == 4,
-        "孤児断片の後ろにある最初の ADTS syncword を見つける");
-
-    auto falseCandidate = makeADTSFrame(7, 0x55);
-    falseCandidate[5] = 0xe0;
-    falseCandidate[6] = 0x00;
-    std::vector<uint8_t> falseThenValid = falseCandidate;
-    falseThenValid.push_back(0x00);
-    falseThenValid.insert(falseThenValid.end(), frame15.begin(), frame15.end());
-    falseThenValid.insert(falseThenValid.end(), frame20.begin(), frame20.end());
-    expect(tsrFindADTSSync(falseThenValid.data(), falseThenValid.size(), syncOffset)
-        && syncOffset == falseCandidate.size() + 1,
-        "次 frame が成立しない偽 syncword を読み飛ばす");
     const std::array<uint8_t, 8> noSync = { 0, 1, 2, 3, 4, 5, 6, 7 };
-    expect(!tsrFindADTSSync(noSync.data(), noSync.size(), syncOffset),
-        "有効な ADTS syncword がない payload を検出する");
+    parser.reset();
+    expect(unitsEqual(parser.parse(noSync.data(), noSync.size(), 9000), { { 0, true, 9000 } }),
+        "ヘッダが見つからなければ、PES全体を一つの単位にする");
 }
 
 std::vector<uint8_t> collectTSPayload(const std::vector<std::vector<uint8_t>>& packets) {
@@ -671,7 +716,9 @@ int main() {
     testPCRReadWrite();
     testPESRewrite();
     testPESCutSelection();
-    testADTSBoundaryHelpers();
+    testSourceClock();
+    testExtractPCR();
+    testADTSParser();
     testPESPacketize();
     testContinuityRewriter();
 

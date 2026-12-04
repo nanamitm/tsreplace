@@ -93,16 +93,17 @@ def check_audio(source, output, audio_pids, boundary):
                 assert replaced_es == original_es, "末尾以外の音声が変更されています"
             else:
                 assert original_es.startswith(replaced_es), "最後の音声PESが一致しません"
-                # 末尾の未完結ADTSフレームだけを除いたことを確認する。
-                offset = 0
+                # 境界以降に始まるフレームと、末尾の未完結ADTSフレームだけを除いたことを確認する。
+                offset, pts = 0, expected[index][0]
                 while offset < len(replaced_es):
                     header = replaced_es[offset:offset + 7]
                     assert len(header) == 7 and header[0] == 255 and header[1] & 0xf6 == 0xf0
                     length = ((header[3] & 3) << 11) | header[4] << 3 | header[5] >> 5
-                    assert length >= 7
+                    assert length >= 7 and pts < boundary
                     offset += length
+                    pts += 1920
                 assert offset == len(replaced_es), "最後のAACフレームが途中で切れています"
-                if len(original_es) > offset:
+                if len(original_es) > offset and pts < boundary:
                     header = original_es[offset:offset + 7]
                     length = ((header[3] & 3) << 11) | header[4] << 3 | header[5] >> 5
                     assert len(original_es) - offset < length, "完全なAACフレームが欠落しています"
