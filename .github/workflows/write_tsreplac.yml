@@ -9,6 +9,9 @@ on:
       - 'scripts/test_static_cli.py'
       - 'scripts/test_recording_host.py'
       - 'scripts/test_internal_encoder_eof.py'
+      - 'scripts/test_encoder_process.py'
+      - 'scripts/test_host_watchdog.py'
+      - 'scripts/test_replace_output.py'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
     paths:
@@ -18,6 +21,9 @@ on:
       - 'scripts/test_static_cli.py'
       - 'scripts/test_recording_host.py'
       - 'scripts/test_internal_encoder_eof.py'
+      - 'scripts/test_encoder_process.py'
+      - 'scripts/test_host_watchdog.py'
+      - 'scripts/test_replace_output.py'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
 
@@ -42,6 +48,14 @@ jobs:
       - name: Test standalone CLI without FFmpeg DLLs
         shell: pwsh
         run: python scripts/test_static_cli.py --tsreplace Write_TSReplac/build/${{ matrix.architecture }}/Release/tsreplace.exe --work-dir work/static-cli-smoke
+      - name: Install FFmpeg for encoder process tests
+        shell: pwsh
+        run: choco install ffmpeg --yes --no-progress
+      - name: Test external encoder and interruptible shutdown
+        shell: pwsh
+        run: >-
+          python scripts/test_encoder_process.py --tsreplace Write_TSReplac/build/${{ matrix.architecture }}/Release/tsreplace.exe
+          --ffmpeg C:/ProgramData/chocolatey/bin/ffmpeg.exe --work-dir work/encoder-process-test
       - name: Package corresponding sources
         shell: pwsh
         run: python Write_TSReplac/package_sources.py --vcpkg-root $env:VCPKG_INSTALLATION_ROOT --output work/Write_TSReplac-sources.zip
@@ -80,10 +94,18 @@ jobs:
           cmake --build Write_TSReplac/build/linux
       - name: Test plugin ABI and processes
         run: ctest --test-dir Write_TSReplac/build/linux --output-on-failure
+      - name: Test external encoder and interruptible shutdown
+        run: >-
+          python3 scripts/test_encoder_process.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/encoder-process-test
       - name: Test recordings with the CPU encoder
         run: >-
           python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
           --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg /usr/bin/ffmpeg --work-dir work/recording-host-test
+      - name: Test Host watchdog process cleanup
+        run: >-
+          python3 scripts/test_host_watchdog.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
+          --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg /usr/bin/ffmpeg --work-dir work/host-watchdog-test
       - uses: actions/upload-artifact@v7
         with:
           name: Write_TSReplac-ubuntu-24.04-x64
