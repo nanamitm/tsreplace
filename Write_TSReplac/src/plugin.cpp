@@ -15,6 +15,7 @@ constexpr NativeChar defaultHost[] = "TSReplacHost";
 class Writer {
 public:
     std::mutex apiMutex;
+    bool deleted = false; // apiMutexの下で確定し、検索済みの呼び出しも拒否する。
     ~Writer() { stop(); }
     bool start(const wchar_t* name, bool overwrite) {
         if (!name || !*name) return false;
@@ -87,12 +88,15 @@ std::shared_ptr<Writer> find(DWORD id) {
     auto it = controls.find(id);
     return it == controls.end() ? nullptr : it->second;
 }
+template<class F> BOOL callWriter(const std::shared_ptr<Writer>& writer, F operation) {
+    if (!writer) return FALSE;
+    std::lock_guard<std::mutex> lock(writer->apiMutex);
+    if (writer->deleted) return FALSE;
+    return operation(*writer) ? TRUE : FALSE;
+}
 template<class F> BOOL call(DWORD id, F operation) noexcept {
     try {
-        auto writer = find(id);
-        if (!writer) return FALSE;
-        std::lock_guard<std::mutex> lock(writer->apiMutex);
-        return operation(*writer) ? TRUE : FALSE;
+        return callWriter(find(id), operation);
     } catch (const std::exception& error) {
         debugMessage(std::string("Write_TSReplac: ") + error.what() + "\n");
         return FALSE;
@@ -137,6 +141,7 @@ TSR_EXPORT BOOL WINAPI DeleteCtrl(DWORD id) noexcept {
         std::shared_ptr<Writer> writer;
         { std::lock_guard<std::mutex> lock(controlsMutex); auto it = controls.find(id); if (it == controls.end()) return FALSE; writer = std::move(it->second); controls.erase(it); }
         std::lock_guard<std::mutex> lock(writer->apiMutex);
+        writer->deleted = true;
         return writer->stop();
     } catch (...) { return FALSE; }
 }
