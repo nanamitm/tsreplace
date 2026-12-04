@@ -1031,6 +1031,7 @@ TSReplace::TSReplace() :
     m_fpTSOut(),
     m_fpTSOutStdioBuf(),
     m_inputAbort(false),
+    m_inputError(false),
     m_threadInputTS(),
     m_threadOutputTS(),
     m_queueOutput(),
@@ -1101,8 +1102,14 @@ RGY_ERR TSReplace::close() {
     auto sts = RGY_ERR_NONE;
     m_inputAbort = true;
     //エンコーダの終了
-    if (m_encoder) {
+    if (m_threadSendEncoder) {
+        // 標準入力は送信スレッドが閉じる。送信スレッドがエンコーダーの出力待ちで止まらないよう、出力も読み捨てる。
         AddMessage(RGY_LOG_DEBUG, _T("Close Encoder stdin.\n"));
+        m_queueInputEncoder->discard();
+        if (m_encQueueOut) {
+            m_encQueueOut->discard();
+        }
+    } else if (m_encoder) {
         m_encoder->stdInFpClose();
     }
     if (m_encThreadOut.joinable()) {
@@ -1123,8 +1130,6 @@ RGY_ERR TSReplace::close() {
         }
         m_threadSendEncoder.reset();
     }
-    AddMessage(RGY_LOG_DEBUG, _T("Close encoder input queue.\n"));
-    m_queueInputEncoder.reset();
     m_videoReplace.reset();
     if (m_threadInputTS) {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread to read input.\n"));
@@ -1133,6 +1138,9 @@ RGY_ERR TSReplace::close() {
         }
         m_threadInputTS.reset();
     }
+    // 入力スレッドが使用しているため、入力スレッドの終了後に破棄する
+    AddMessage(RGY_LOG_DEBUG, _T("Close encoder input queue.\n"));
+    m_queueInputEncoder.reset();
     AddMessage(RGY_LOG_DEBUG, _T("Close ts input queue.\n"));
     m_queueInputReplace.reset();
 
@@ -1179,6 +1187,9 @@ RGY_ERR TSReplace::close() {
     }
     if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
         sts = err;
+    }
+    if (m_inputError && sts == RGY_ERR_NONE) {
+        sts = RGY_ERR_UNKNOWN;
     }
     if (m_copyFileTs
         && _tcscmp(m_fileOut.c_str(), _T("-")) != 0
@@ -1394,7 +1405,7 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
         m_queueInputReplace->setMaxCapacity(m_fileTSBufSize);
         AddMessage(RGY_LOG_DEBUG, _T("Create queue for input (replace).\n"));
     }
-    if (!m_queueInputPreAnalysis && !m_preAnalysisFin) {
+    if (!m_preAnalysisFin && !m_queueInputPreAnalysis) { // 事前解析の終了後は、キューは入力スレッドが破棄する
         m_queueInputPreAnalysis = std::make_unique<RGYQueueBuffer>();
         m_queueInputPreAnalysis->init(m_fileTSBufSize);
         m_queueInputPreAnalysis->setMaxCapacity(m_fileTSBufSize);
@@ -1448,6 +1459,10 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
                         }
                     }
                 }
+            }
+            if (ferror(m_fpTSIn.get())) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to read input.\n"));
+                m_inputError = true;
             }
             AddMessage(RGY_LOG_DEBUG, _T("Reached input ts EOF.\n"));
             if (m_queueInputEncoder) m_queueInputEncoder->setEOF();
@@ -2385,6 +2400,7 @@ TSReplace::EncoderType TSReplace::getEncoderType() {
         return EncoderType::Unknwon;
     }
     auto output = encoder->getOutput();
+    encoder->waitAndGetExitCode();
     // outputの1行目を取得
     if (auto linedndpos = output.find_first_of("\n"); linedndpos != std::string::npos) {
         output = output.substr(0, linedndpos);
@@ -2444,33 +2460,28 @@ RGY_ERR TSReplace::initEncoder() {
 #endif
     }
 
+    m_encQueueOut = std::make_unique<RGYQueueBuffer>();
+
     // エンコーダーに転送するスレッドを起動
     m_threadSendEncoder = std::make_unique<std::thread>([&]() {
-        RGY_ERR sts = RGY_ERR_NONE;
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to send input ts to encoder.\n"));
         std::vector<uint8_t> readBuffer(1 * 1024 * 1024);
-        while (!m_inputAbort && m_encoder && m_encoder->processAlive()) {
-            auto bytes_read = m_queueInputEncoder->popDataBlock(readBuffer.data(), readBuffer.size());
-            if (bytes_read < 0) {
-                break;
+        bool encoderClosed = false;
+        int64_t bytes_read = 0;
+        while ((bytes_read = m_queueInputEncoder->popDataBlock(readBuffer.data(), readBuffer.size())) >= 0) {
+            if (encoderClosed) {
+                continue; // 入力スレッドを止めないよう、読み捨てる
             }
-            const auto bytes_sent = (decltype(bytes_read))m_encoder->stdInFpWrite(readBuffer.data(), (size_t)bytes_read);
-            if (bytes_sent != bytes_read) {
-                AddMessage(RGY_LOG_ERROR, _T("Failed to send bitstream to encoder.\n"));
-                sts = RGY_ERR_UNKNOWN;
-                break;
+            if (m_encoder->stdInFpWrite(readBuffer.data(), (size_t)bytes_read) != (size_t)bytes_read
+                || m_encoder->stdInFpFlush() != 0) {
+                AddMessage(RGY_LOG_WARN, _T("Encoder stopped reading before the end of input.\n"));
+                m_encoder->stdInFpClose();
+                encoderClosed = true;
             }
-            m_encoder->stdInFpFlush();
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder input EOF.\n"));
         m_encoder->stdInFpClose();
-        if (sts != RGY_ERR_NONE) {
-            m_inputAbort = true;
-        }
-        return sts;
     });
-
-    m_encQueueOut = std::make_unique<RGYQueueBuffer>();
 
     m_encThreadOut = std::thread([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to receive encoded data from encoder.\n"));
@@ -3262,7 +3273,7 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
     //log-levelの取得
     RGYParamLogLevel loglevel(RGY_LOG_INFO);
     for (int iarg = 1; iarg < argc - 1; iarg++) {
-        if (tstring(argv[iarg]) == _T("--encoder")) { // --encoder以降はエンコーダのオプション
+        if (tstring(argv[iarg]) == _T("--encoder") || tstring(argv[iarg]) == _T("-e")) { // --encoder以降はエンコーダのオプション
             break;
         }
         if (tstring(argv[iarg]) == _T("--log-level")) {
@@ -3276,7 +3287,7 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
         if (argv[i] == nullptr) {
             continue;
         }
-        if (tstring(argv[i]) == _T("--encoder")) { // --encoder以降はエンコーダのオプション
+        if (tstring(argv[i]) == _T("--encoder") || tstring(argv[i]) == _T("-e")) { // --encoder以降はエンコーダのオプション
             break;
         }
         const TCHAR *option_name = nullptr;
