@@ -17,19 +17,26 @@ def difference(a, b):
     return (a - b + WRAP // 2) % WRAP - WRAP // 2
 
 
-def pes_list(packets, number):
-    """PIDのPESを、(PTS, ペイロード)のリストにする。PTSがなければNone。"""
+def pes_data_list(packets, number):
+    """PIDのPESを、TSパケットにまたがるヘッダーも含めて組み立てる。"""
     result = []
     for packet in packets:
         if pid(packet) != number or not packet[3] & 0x10:
             continue
-        payload = packet[payload_offset(packet):]
         if packet[1] & 0x40:
-            assert payload[:3] == b"\0\0\1", "PESヘッダがありません"
-            result.append((read_timestamp(payload[9:]) if payload[7] & 0x80 else None, bytearray()))
-            payload = payload[9 + payload[8]:]
+            result.append(bytearray())
         if result:
-            result[-1][1].extend(payload)
+            result[-1].extend(packet[payload_offset(packet):])
+    return result
+
+
+def pes_list(packets, number):
+    """PIDのPESを、(PTS, ペイロード)のリストにする。PTSがなければNone。"""
+    result = []
+    for pes in pes_data_list(packets, number):
+        assert pes[:3] == b"\0\0\1", "PESヘッダがありません"
+        pts = read_timestamp(pes[9:]) if pes[7] & 0x80 else None
+        result.append((pts, pes[9 + pes[8]:]))
     return result
 
 
@@ -52,17 +59,27 @@ def audio_frames(packets):
     return result
 
 
-def make_pes(number, stream_id, pts, body, counter):
+def make_pes(number, stream_id, pts, body, counter, first_payload=184, dts=None):
     """PESを作り、(TSパケットのリスト, 次の連続性カウンター)を返す。"""
-    header = b"\0\0\1" + bytes([stream_id]) + (len(body) + (3 if pts is None else 8)).to_bytes(2, "big")
-    data = header + (b"\x80\0\0" if pts is None else b"\x80\x80\x05" + make_timestamp(2, pts)) + body
-    packets = []
-    for position in range(0, len(data), 184):
-        part = data[position:position + 184]
+    timing = b"\x80\0\0"
+    if dts is not None:
+        timing = b"\x80\xc0\x0a" + make_timestamp(3, pts) + make_timestamp(1, dts)
+    elif pts is not None:
+        timing = b"\x80\x80\x05" + make_timestamp(2, pts)
+    data = b"\0\0\1" + bytes([stream_id]) + (len(timing) + len(body)).to_bytes(2, "big") + timing + body
+    return make_packets(number, data, counter, first_payload)
+
+
+def make_packets(number, data, counter, first_payload=184):
+    """PESのデータをTSパケットに分け、(TSパケットのリスト, 次の連続性カウンター)を返す。"""
+    packets, position = [], 0
+    while position < len(data):
+        part = data[position:position + (184 if position else first_payload)]
         stuffing = b"" if len(part) == 184 else bytes([183 - len(part)]) + (b"\0" + b"\xff" * (182 - len(part)) if len(part) < 183 else b"")
         packets.append(bytes([0x47, (0 if position else 0x40) | number >> 8, number & 255, (0x30 if stuffing else 0x10) | counter & 15])
                        + stuffing + part)
         counter += 1
+        position += len(part)
     return packets, counter
 
 
@@ -93,6 +110,29 @@ class Tester:
             if pcr is not None and (last is None or pcr - last >= 18000):
                 result += make_pes(CAPTION, 0xbd, pcr + 45000, b"caption %04d" % count, count)[0]
                 last, count = pcr, count + 1
+        return result
+
+    def with_text_pes(self, insertion_clock, caption_pts, marker, *, first_payload=184, dts=None):
+        """指定したPCRまで待ち、字幕と文字スーパーのPESを挿入する。"""
+        packets = [packet for number in (CAPTION, CAPTION + 1)
+                   for packet in make_pes(number, 0xbd, caption_pts, marker, 0, first_payload, dts)[0]]
+        return self.with_inserted(insertion_clock, packets, audio=audio)
+
+    def with_inserted(self, insertion_clock, packets, *, audio=True):
+        """PMTに字幕と文字スーパーを加え、指定したPCRに達したところでパケットを挿入する。"""
+        superimpose = CAPTION + 1
+        result, tables, inserted = [], 0, False
+        for packet in self.source:
+            if pid(packet) == PMT:
+                packet = pmt_packet(tables, 0, VIDEO, [(2, VIDEO, b""), (15, AUDIO, b""),
+                                                       (6, CAPTION, b"\x52\x01\x30"), (6, superimpose, b"\x52\x01\x38")])
+                tables += 1
+            result.append(packet)
+            pcr = read_pcr(packet)
+            if not inserted and pcr is not None and pcr >= insertion_clock:
+                result += packets
+                inserted = True
+        assert inserted
         return result
 
     def with_audio_size(self, size):
@@ -238,6 +278,61 @@ class Tester:
                 output, actual = self.check(name, damaged, (), head, tail)
                 assert actual == clocks, (name, "PCRの数", actual, clocks)
                 assert len(pes_list(output, CAPTION)) >= (50 if tail else 25), (name, "字幕が欠けています")
+
+    def test_split_text_pes_timestamps(self):
+        first, last = 100, 200
+        pts, dts = self.video[230], self.video[229]
+        cut_duration = self.video[last] - self.video[first]
+        for prefix in (11, 16):
+            source = self.with_text_pes(self.video[228], pts, b"split header", first_payload=prefix, dts=dts)
+            output, _ = self.check(("split text PES", prefix), source, ((first, last),))
+            for number in (CAPTION, CAPTION + 1):
+                output_pes, = pes_data_list(output, number)
+                assert output_pes[19:] == b"split header"
+                assert read_timestamp(output_pes[9:]) == pts - cut_duration
+                assert read_timestamp(output_pes[14:]) == dts - cut_duration
+
+    def test_text_pes_header_edges(self):
+        first, last = 100, 200
+        superimpose = CAPTION + 1
+        cut_duration = self.video[last] - self.video[first]
+        # オプションのヘッダーを持たない短いPES (stream_id 0xBF) は、時刻を待たずにそのまま出力する
+        body = b"\x81\xff\xf0short"
+        short = b"\0\0\1\xbf" + len(body).to_bytes(2, "big") + body
+        packets = make_packets(superimpose, short, 0)[0]
+        # ヘッダーの途中でCCが飛んだPESは捨て、次のPESから元に戻る
+        gap, counter = make_pes(CAPTION, 0xbd, self.video[230], b"lost" * 60, 0, first_payload=11, dts=self.video[229])
+        after, _ = make_pes(CAPTION, 0xbd, self.video[232], b"after gap", counter)
+        packets += [gap[0]] + gap[2:] + after
+        source = self.with_inserted(self.video[228], packets)
+        result = self.execute(source, ((first, last),))
+        assert result.returncode == 0, result.stdout[-400:].decode(errors="replace")
+        output = split(self.output.read_bytes())
+        assert pes_data_list(output, superimpose) == [short], "短いPESが欠けています"
+        assert pes_list(output, CAPTION) == [(self.video[232] - cut_duration, b"after gap")], pes_list(output, CAPTION)
+        assert b"Dropped a PES" in result.stdout, "捨てたPESの警告がありません"
+
+    def test_mpeg_audio_head(self):
+        """MPEG-1/2音声は、出力の開始後に始まるPESを、時刻が先頭トリムより前でも残す。"""
+        head = 80
+        source, tables = [], 0
+        for packet in self.source:
+            if pid(packet) == PMT:
+                packet = pmt_packet(tables, 0, VIDEO, [(2, VIDEO, b""), (4, AUDIO, b"")])
+                tables += 1
+            source.append(packet)
+        result = self.execute(source, head=head)
+        assert result.returncode == 0, result.stdout[-400:].decode(errors="replace")
+        audio = [pts for pts, _ in pes_list(split(self.output.read_bytes()), AUDIO)]
+        assert audio and audio[0] < self.video[head], ("先頭の音声が欠けています", audio[:1], self.video[head])
+        assert difference(self.video[head], audio[0]) < 90000, "開始前の音声が残っています"
+
+    def test_text_before_head(self):
+        head = 80
+        for prefix in (184, 11):
+            source = self.with_text_pes(self.video[head] + 45000, self.video[head] - 3000, b"before trim", first_payload=prefix)
+            output, _ = self.check(("text with PTS before head", prefix), source, (), head=head)
+            assert not pes_list(output, CAPTION) and not pes_list(output, CAPTION + 1)
 
     def test_captions_before_tail(self):
         source = self.with_captions()

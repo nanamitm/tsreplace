@@ -421,22 +421,25 @@ int64_t RGYTSDemuxer::parsePESPTS(const uint8_t *ptr) {
 }
 
 RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const RGYTSPacket& pkt) {
-    // https://www.jushin-s.co.jp/michi/download/97_t43.pdf
-    // https://dvd.sourceforge.net/dvdinfo/pes-hdr.html
-    RGYTSPESHeader pes = { 0 };
+    const auto& header = pkt.header;
+    if (!header.PayloadStartFlag || (header.adaptation & 1) == 0 || header.payloadSize < PES_START_SIZE
+        || header.payloadSize > 184 || pkt.datasize() < 188) {
+        return parsePESHeader(nullptr, 0);
+    }
+    // Do not include framing bytes after the TS packet.
+    return parsePESHeader(pkt.data() + 188 - header.payloadSize, header.payloadSize);
+}
+
+RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const uint8_t *ptr, size_t size) {
+    RGYTSPESHeader pes = {};
     pes.pts = TIMESTAMP_INVALID_VALUE;
     pes.dts = TIMESTAMP_INVALID_VALUE;
     static constexpr uint8_t PES_START_CODE[] = { 0x00, 0x00, 0x01 };
-    const auto& header = pkt.header;
-    if (!header.PayloadStartFlag || (header.adaptation & 1) == 0 || header.payloadSize < PES_START_SIZE
-        || header.payloadSize > 184 || pkt.datasize() < 188) return pes;
-    // The PES starts at the payload, after adaptation data. Do not include framing bytes after the TS packet.
-    const uint8_t *const pkt_fin = pkt.data() + 188;
-    const uint8_t *ptr = pkt_fin - header.payloadSize;
-    if (memcmp(ptr, PES_START_CODE, sizeof(PES_START_CODE)) != 0) return pes;
+    if (!ptr || size < PES_START_SIZE || memcmp(ptr, PES_START_CODE, sizeof(PES_START_CODE)) != 0) return pes;
+    const auto *const dataEnd = ptr + size;
     pes.stream_id = ptr[3];
     pes.pes_len = read16(ptr + 4);
-    if (pkt_fin - ptr >= PES_HEADER_SIZE && rgyPESStreamHasOptionalHeader((uint8_t)pes.stream_id) && (ptr[6] & 0xC0) == (0x80)) {
+    if (dataEnd - ptr >= PES_HEADER_SIZE && rgyPESStreamHasOptionalHeader((uint8_t)pes.stream_id) && (ptr[6] & 0xC0) == (0x80)) {
         pes.scramble                  = (ptr[6] & 0x30) >> 4;
         pes.priority                  = (ptr[6] & 0x08) != 0;
         pes.data_align                = (ptr[6] & 0x04) != 0;
@@ -452,7 +455,7 @@ RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const RGYTSPacket& pkt) {
         pes.ext_flag                  = (ptr[7] & 0x01) != 0;
         pes.pes_header_len            =  ptr[8];
         ptr += PES_HEADER_SIZE;
-        const auto headerEnd = ptr + std::min<ptrdiff_t>(pes.pes_header_len, pkt_fin - ptr);
+        const auto headerEnd = ptr + std::min<ptrdiff_t>(pes.pes_header_len, dataEnd - ptr);
         const int timestampBytes = pes.pts_flag ? (pes.dts_flag ? 10 : 5) : 0;
         if ((!pes.pts_flag && pes.dts_flag) || headerEnd - ptr < timestampBytes) return pes;
         const auto validTimestamp = [](const uint8_t *field, int prefix) {
