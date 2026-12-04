@@ -2477,6 +2477,9 @@ RGY_ERR TSReplace::restruct() {
             if (err != RGY_ERR_NONE) {
                 return err;
             }
+            if (service) {
+                service = m_demuxer->service(); // parseで対象サービスが切り替わると、以前のものは解放される
+            }
 
             // Cutting中に出力開始点を超えたかどうかを判定する
             if (ret.pts != TIMESTAMP_INVALID_VALUE) {

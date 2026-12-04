@@ -123,6 +123,7 @@ RGYTSDemuxer::RGYTSDemuxer() :
     m_pat(),
     m_patPsi(),
     m_programs(),
+    m_retiredProgram(),
     m_targetService(nullptr),
     m_pcr(-1) {
 
@@ -577,6 +578,13 @@ RGYTSDemuxProgram *RGYTSDemuxer::selectProgramFromPID(const int pid) {
             }
         }
     }
+    if (m_retiredProgram) {
+        for (const auto& stream : m_retiredProgram->service.pidList) {
+            if (stream.pid == pid) {
+                return m_retiredProgram.get();
+            }
+        }
+    }
     return nullptr;
 }
 
@@ -614,6 +622,13 @@ void RGYTSDemuxer::checkPMTList() {
         if (!found) {
             m_programs[i] = std::make_unique<RGYTSDemuxProgram>();
             m_programs[i]->pmt_pid = m_pat->pmt[i];
+        }
+    }
+    // 対象サービスがPATから消えた場合やPMTのPIDが変わった場合も、次の対象のPMTが届くまではm_targetServiceから参照される
+    for (auto& program : program_tmp) {
+        if (program && m_targetService == &program->service) {
+            m_retiredProgram = std::move(program);
+            break;
         }
     }
 }
@@ -655,6 +670,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
             auto pmt_pid = selectServiceID();
             if (pmt_pid && pmt_pid->pmt_pid == program->pmt_pid.pmt_pid) {
                 m_targetService = &program->service;
+                m_retiredProgram.reset();
             }
             return { RGY_ERR_NONE, std::move(result) };
         }
@@ -664,6 +680,12 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
     // PIDからどのserviceか検索する
     auto service = selectProgramFromPID(packetHeader.PID);
     if (service) {
+        if (service == m_retiredProgram.get() && packetHeader.PID == service->pmt_pid.pmt_pid) {
+            // PATから消えたPMTは解析も出力もしない
+            result.type = RGYTSPacketType::UNKNOWN;
+            result.programNumber = service->pmt_pid.program_number;
+            return { RGY_ERR_NONE, std::move(result) };
+        }
         // 見つかったらprogramNumberを設定する
         result.programNumber = service->pmt_pid.program_number;
         // stream_typeも設定
