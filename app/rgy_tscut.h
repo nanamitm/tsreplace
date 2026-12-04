@@ -12,6 +12,7 @@
 #include "rgy_err.h"
 #include "rgy_tchar.h"
 #include "rgy_tsutil.h"
+#include "rgy_tsstruct.h"
 
 struct TSRCutRange {
     int64_t start;
@@ -30,7 +31,7 @@ int64_t tsPacketReadOPCRBase(const uint8_t *pkt188);
 bool tsPacketWriteOPCRBase(uint8_t *pkt188, int64_t opcrBase);
 bool tsPacketRewritePESTimestamps(uint8_t *pkt188, size_t size, int64_t pts, int64_t dts);
 // 対象サービス内で PES 単位のカットを行う PID かを判定する。
-bool tsrIsPESCutTargetPID(uint16_t packetPid, int aud0Pid, int aud1Pid, int captionPid, int superimposePid);
+bool tsrIsPESCutTargetPID(uint16_t packetPid, const RGYService& service);
 // PESと同じPIDで送られてきたPCR/OPCRを、PCRだけのパケットとして取り出す。
 // 取り出した後のpkt188には、PCR/OPCRは残らない。PCRがなければfalseを返す。
 bool tsrExtractPCRPacket(uint8_t *pkt188, std::vector<uint8_t>& pcrPacket);

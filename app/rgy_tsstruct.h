@@ -182,6 +182,10 @@ enum class RGYTSStreamType : uint8_t {
 struct RGYTSStreamInfo {
     RGYTSStreamType type;
     int pid;
+
+    bool isAudio() const {
+        return type == RGYTSStreamType::ADTS_TRANSPORT || type == RGYTSStreamType::MPEG2_AUDIO;
+    }
 };
 
 struct RGYTSStream {

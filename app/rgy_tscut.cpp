@@ -221,12 +221,12 @@ bool tsPacketRewritePESTimestamps(uint8_t *pkt188, size_t size, int64_t pts, int
     return true;
 }
 
-bool tsrIsPESCutTargetPID(uint16_t packetPid, int aud0Pid, int aud1Pid, int captionPid, int superimposePid) {
-    const auto matches = [packetPid](int targetPid) {
-        // PID 0 は未設定値や PAT、0x1fff は null packet なので PES カット対象にしない。
-        return targetPid > 0 && targetPid < 0x1fff && packetPid == targetPid;
-    };
-    return matches(aud0Pid) || matches(aud1Pid) || matches(captionPid) || matches(superimposePid);
+bool tsrIsPESCutTargetPID(uint16_t packetPid, const RGYService& service) {
+    if (packetPid == 0 || packetPid >= 0x1fff) return false;
+    return packetPid == service.cap.stream.pid || packetPid == service.pidSuperimpose
+        || std::any_of(service.pidList.begin(), service.pidList.end(), [packetPid](const auto& stream) {
+            return stream.pid == packetPid && stream.isAudio();
+        });
 }
 
 bool tsrExtractPCRPacket(uint8_t *pkt188, std::vector<uint8_t>& pcrPacket) {

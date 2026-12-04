@@ -1830,8 +1830,7 @@ bool splitPESHeaderAndPayload(const std::vector<uint8_t>& pesData,
 bool TSReplace::isCutPES(uint16_t pid) const {
     const auto service = m_demuxer->service();
     return cutMode() && service != nullptr
-        && tsrIsPESCutTargetPID(pid, service->aud0.stream.pid, service->aud1.stream.pid,
-            service->cap.stream.pid, service->pidSuperimpose);
+        && tsrIsPESCutTargetPID(pid, *service);
 }
 
 // フレーム単位でカットする音声のPIDかどうか
@@ -1840,12 +1839,9 @@ bool TSReplace::isCutADTSAudio(uint16_t pid) const {
     if (!cutMode() || service == nullptr) {
         return false;
     }
-    for (const auto& stream : { service->aud0.stream, service->aud1.stream }) {
-        if (stream.pid > 0 && stream.pid == pid) {
-            return stream.type == RGYTSStreamType::ADTS_TRANSPORT;
-        }
-    }
-    return false;
+    return std::any_of(service->pidList.begin(), service->pidList.end(), [pid](const auto& stream) {
+        return stream.pid == pid && stream.type == RGYTSStreamType::ADTS_TRANSPORT;
+    });
 }
 
 bool TSReplace::keepADTSFrame(int64_t pts, int64_t sourceClock) const {
@@ -2999,8 +2995,8 @@ RGY_ERR TSReplace::restruct() {
                     (long long)tailTrimPTS());
                 tailTrimReached = true;
                 if (const auto targetService = m_demuxer->service(); targetService != nullptr) {
-                    for (const auto pid : { targetService->aud0.stream.pid, targetService->aud1.stream.pid }) {
-                        if (pid > 0) tailAudioPIDs.push_back((uint16_t)pid);
+                    for (const auto& stream : targetService->pidList) {
+                        if (stream.isAudio()) tailAudioPIDs.push_back((uint16_t)stream.pid);
                     }
                 }
                 m_vidDTSOut = mapToOutput(tailTrimPTS());

@@ -177,6 +177,22 @@ class Tester:
             for name, source in sources:
                 self.check((name, cuts, head, tail), source, cuts, head, tail)
 
+    def test_all_adts_audio_tracks(self):
+        second, third = 0x102, 0x103
+        source, tables = [], 0
+        for packet in self.source:
+            if pid(packet) == PMT:
+                packet = pmt_packet(tables, 0, VIDEO, [(2, VIDEO, b""), (15, AUDIO, b"\x52\x01\x10"),
+                                                       (15, second, b"\x52\x01\x11"), (15, third, b"\x52\x01\x12")])
+                tables += 1
+            source.append(packet)
+            if pid(packet) == AUDIO:
+                source.extend(packet[:2] + bytes([number & 255]) + packet[3:] for number in (second, third))
+
+        output, _ = self.check("three ADTS tracks", source, ((100, 200),), 40, 301)
+        primary = pes_list(output, AUDIO)
+        assert primary and pes_list(output, second) == primary and pes_list(output, third) == primary
+
     def test_wrap(self):
         for index in (30, 150, 250, 299):
             for delta in (0, 3003):

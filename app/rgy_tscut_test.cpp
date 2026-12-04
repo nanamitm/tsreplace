@@ -445,20 +445,21 @@ void testPESCutSelection() {
     constexpr int AUD1_PID = 0x0113;
     constexpr int CAPTION_PID = 0x0116;
     constexpr int SUPERIMPOSE_PID = 0x0117;
-    expect(tsrIsPESCutTargetPID(AUD0_PID, AUD0_PID, AUD1_PID, CAPTION_PID, SUPERIMPOSE_PID),
-        "aud0 を PES カット対象にする");
-    expect(tsrIsPESCutTargetPID(AUD1_PID, AUD0_PID, AUD1_PID, CAPTION_PID, SUPERIMPOSE_PID),
-        "aud1 を PES カット対象にする");
-    expect(tsrIsPESCutTargetPID(CAPTION_PID, AUD0_PID, AUD1_PID, CAPTION_PID, SUPERIMPOSE_PID),
-        "caption を PES カット対象にする");
-    expect(tsrIsPESCutTargetPID(SUPERIMPOSE_PID, AUD0_PID, AUD1_PID, CAPTION_PID, SUPERIMPOSE_PID),
-        "superimpose を PES カット対象にする");
-    expect(!tsrIsPESCutTargetPID(0x0000, 0, AUD1_PID, CAPTION_PID, SUPERIMPOSE_PID),
-        "未設定 PID 0 と PAT を PES カット対象にしない");
-    expect(!tsrIsPESCutTargetPID(0x1fff, AUD0_PID, AUD1_PID, CAPTION_PID, 0x1fff),
-        "null PID を PES カット対象にしない");
-    expect(!tsrIsPESCutTargetPID(0x0100, AUD0_PID, AUD1_PID, CAPTION_PID, SUPERIMPOSE_PID),
-        "対象サービスの PES PID 以外をカット対象にしない");
+    constexpr int AUD2_PID = 0x0114;
+    RGYService service = {};
+    service.cap.stream.pid = CAPTION_PID;
+    service.pidSuperimpose = SUPERIMPOSE_PID;
+    service.pidList = {{RGYTSStreamType::ADTS_TRANSPORT, AUD0_PID},
+                       {RGYTSStreamType::MPEG2_AUDIO, AUD1_PID},
+                       {RGYTSStreamType::ADTS_TRANSPORT, AUD2_PID}};
+    expect(tsrIsPESCutTargetPID(AUD0_PID, service), "aud0 を PES カット対象にする");
+    expect(tsrIsPESCutTargetPID(AUD1_PID, service), "aud1 を PES カット対象にする");
+    expect(tsrIsPESCutTargetPID(AUD2_PID, service), "3本目の音声を PES カット対象にする");
+    expect(tsrIsPESCutTargetPID(CAPTION_PID, service), "caption を PES カット対象にする");
+    expect(tsrIsPESCutTargetPID(SUPERIMPOSE_PID, service), "superimpose を PES カット対象にする");
+    expect(!tsrIsPESCutTargetPID(0x0000, service), "未設定 PID 0 と PAT を PES カット対象にしない");
+    expect(!tsrIsPESCutTargetPID(0x1fff, service), "null PID を PES カット対象にしない");
+    expect(!tsrIsPESCutTargetPID(0x0100, service), "対象サービスの PES PID 以外をカット対象にしない");
 
     constexpr int64_t PES_PTS = 123456;
     constexpr int64_t SOURCE_CLOCK = 654321;

@@ -720,7 +720,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         result.programNumber = service->pmt_pid.program_number;
         // stream_typeも設定
         for (const auto& st : service->service.pidList) {
-            if (packetHeader.PID == st.pid) {
+            if (packetHeader.PID == st.pid && st.type != RGYTSStreamType::UNKNOWN) {
                 result.stream = st;
                 break;
             }
@@ -737,6 +737,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
                    packetHeader.PID == service->service.vid.stream.pid
                 || packetHeader.PID == service->service.aud0.stream.pid
                 || packetHeader.PID == service->service.aud1.stream.pid
+                || (m_parsePESTimestampAllStreams && result.stream.isAudio())
                 || packetHeader.PID == service->service.cap.stream.pid
                 || packetHeader.PID == service->service.pidSuperimpose;
             AddMessage((pcr != TIMESTAMP_INVALID_VALUE || pcrMuxedWithOtherStream) ? RGY_LOG_TRACE : RGY_LOG_WARN,
@@ -758,10 +759,10 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
-        } else if (m_parsePESTimestampAllStreams && packetHeader.PID == service->service.aud1.stream.pid) {
+        } else if (m_parsePESTimestampAllStreams && result.stream.isAudio()) {
             if (packetHeader.PayloadStartFlag) {
                 auto pes = parsePESHeader(*pkt);
-                AddMessage(RGY_LOG_TRACE, _T("  pid aud1 0x%04x, %lld\n"), packetHeader.PID, pes.pts);
+                AddMessage(RGY_LOG_TRACE, _T("  pid audio 0x%04x, %lld\n"), packetHeader.PID, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
