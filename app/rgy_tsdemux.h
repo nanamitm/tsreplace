@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <cstdarg>
+#include <optional>
 #include "rgy_tsutil.h"
 #include "rgy_tsstruct.h"
 #include "rgy_err.h"
@@ -147,6 +148,8 @@ protected:
     int parsePSI(RGYTS_PSI *psi, const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
     std::unique_ptr<RGYTS_PAT> parsePAT(const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
 
+    std::unique_ptr<RGYTS_PAT> parsePATSection(const uint8_t *data, int size);
+
     void parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter);
     bool parsePMT(RGYTSDemuxProgram *program);
     int64_t parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet);
@@ -190,6 +193,11 @@ protected:
     std::shared_ptr<RGYLog> m_log;
     std::unique_ptr<RGYTS_PAT> m_pat;
     RGYTS_PSI m_patPsi; // PAT抽出用領域
+    struct {
+        int tsid = -1;
+        int version = -1;
+        std::vector<std::optional<std::vector<RGYTS_PMT_PID>>> sections;
+    } m_patAssembly;
     std::vector<std::unique_ptr<RGYTSDemuxProgram>> m_programs;
     std::unique_ptr<RGYTSDemuxProgram> m_retiredProgram; // PATから消えた対象サービス (次の対象が決まるまで保持する)
     RGYService *m_targetService;
