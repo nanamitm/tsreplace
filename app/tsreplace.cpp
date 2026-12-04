@@ -3153,7 +3153,15 @@ static bool is_same_regular_file(const tstring& path1, const tstring& path2) {
         return false;
     }
     const auto c2 = std::filesystem::weakly_canonical(p2, ec);
-    return !ec && c1 == c2;
+    if (ec) {
+        return false;
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    // 未作成のパスも、Windowsでは大文字・小文字の違いで同じ書き込み先になり得る。
+    return CompareStringOrdinal(c1.c_str(), -1, c2.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+    return c1 == c2;
+#endif
 }
 
 int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYParamLogLevel& loglevel) {

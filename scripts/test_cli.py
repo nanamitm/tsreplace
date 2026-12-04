@@ -130,6 +130,16 @@ class Tester:
                     assert text.startswith("<!DOCTYPE html>") and text.count("<body>") == 1, (name, text[:200])
                     assert text.count("</html>") == 1 and text.endswith("</html>\n"), (name, text[-200:])
 
+    def test_same_file_case_windows(self):
+        if os.name != "nt":
+            return
+        for output, log in ((self.root / "case-output.ts", self.root / "CASE-OUTPUT.TS"),
+                            (self.root / "case-dir" / "output.ts", self.root / "CASE-DIR" / "OUTPUT.TS")):
+            assert not output.exists() and not log.exists(), "テスト先は未作成である必要があります"
+            code, text = self.execute("--log", log, output=output)
+            assert code != 0 and "log and output file cannot be the same" in text, text
+            assert not output.exists() and not log.exists(), "重複した書き込み先が作成されました"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
