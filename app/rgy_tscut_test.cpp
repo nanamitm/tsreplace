@@ -470,6 +470,32 @@ void testPESCutSelection() {
         "PTS と source clock がともに未確定なら判定時刻も未確定にする");
 }
 
+void testSourceClock() {
+    constexpr auto NONE = TIMESTAMP_INVALID_VALUE;
+    constexpr int64_t SECOND = 90000, HOUR = SECOND * 3600, WRAP = int64_t{ 1 } << 33;
+    TSRSourceClock clock;
+    expect(clock.update(1, 5000, NONE) && clock.timestamp() == 5000, "PCRより前のPTSを採用する");
+    expect(!clock.update(2, NONE, 1000) && clock.timestamp() == 1000, "PTSがなければPCRを現在の時刻にする");
+    expect(clock.update(1, 1000 + SECOND, NONE) && clock.timestamp() == 1000 + SECOND, "PCRに近いPTSを採用する");
+    expect(!clock.update(1, HOUR, NONE) && clock.timestamp() == 1000, "PCRから離れたPTSは採用しない");
+    expect(clock.update(1, 1000 + SECOND, NONE) && !clock.update(1, HOUR, NONE), "正しいPTSをはさんだら、確認をやり直す");
+    expect(!clock.update(3, HOUR + 1, NONE), "PTSはPIDごとに確認する");
+    expect(clock.update(1, HOUR + 3003, NONE) && clock.timestamp() == HOUR + 3003, "離れたPTSが続けば採用する");
+
+    expect(!clock.update(2, NONE, HOUR) && clock.timestamp() == 1000, "離れたPCRは採用しない");
+    clock.update(2, NONE, 4000);
+    expect(clock.timestamp() == 4000, "壊れたPCRの後も、元のPCRを採用する");
+    clock.update(2, NONE, HOUR);
+    clock.update(2, NONE, HOUR + 3000);
+    expect(clock.timestamp() == HOUR + 3000, "PCRが不連続になった後は、新しいPCRを採用する");
+
+    TSRSourceClock wrap;
+    wrap.update(2, NONE, WRAP - 1000);
+    expect(wrap.update(1, 2000, NONE) && wrap.timestamp() == 2000, "wrapをまたぐPTSを採用する");
+    wrap.update(2, NONE, 500);
+    expect(wrap.timestamp() == 500, "wrapしたPCRを採用する");
+}
+
 void testExtractPCR() {
     auto packet = makeTSPacket(0x0110, 0x03, 5);
     packet[1] |= 0x40;
@@ -690,6 +716,7 @@ int main() {
     testPCRReadWrite();
     testPESRewrite();
     testPESCutSelection();
+    testSourceClock();
     testExtractPCR();
     testADTSParser();
     testPESPacketize();

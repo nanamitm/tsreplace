@@ -110,6 +110,21 @@ private:
     mutable size_t m_cachedRange;
 };
 
+// 対象サービスのPCRとPTSから、現在の時刻を求める。
+// 壊れた時刻が1つあるだけでトリムの位置に達したと判断しないよう、離れた時刻は次の値で確認してから採用する。
+class TSRSourceClock {
+public:
+    // ptsを採用できる場合にtrueを返す
+    bool update(uint16_t pid, int64_t pts, int64_t pcr);
+    int64_t timestamp() const { return m_timestamp; }
+
+private:
+    int64_t m_timestamp = TIMESTAMP_INVALID_VALUE;
+    int64_t m_pcr = TIMESTAMP_INVALID_VALUE;
+    int64_t m_pendingPCR = TIMESTAMP_INVALID_VALUE;
+    std::unordered_map<uint16_t, int64_t> m_pendingPTS;
+};
+
 class TSRContinuityRewriter {
 public:
     void process(uint8_t *pkt188);

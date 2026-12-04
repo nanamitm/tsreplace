@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -750,6 +751,42 @@ int64_t TSRCutTimeline::removedBefore(int64_t t) const {
         return m_removedBeforeRange[index];
     }
     return m_removedBeforeRange[index] + std::min(t, range.end) - range.start;
+}
+
+bool TSRSourceClock::update(uint16_t pid, int64_t pts, int64_t pcr) {
+    constexpr int64_t SECOND = 90000;
+    if (pcr != TIMESTAMP_INVALID_VALUE) {
+        const auto continued = [pcr](int64_t previous, int64_t backward, int64_t forward) {
+            const auto diff = diffTimestamp33AMinusB(pcr, previous);
+            return -backward <= diff && diff <= forward;
+        };
+        if (m_pcr == TIMESTAMP_INVALID_VALUE || continued(m_pcr, SECOND, SECOND)
+            || (m_pendingPCR != TIMESTAMP_INVALID_VALUE && continued(m_pendingPCR, 0, 10 * SECOND))) {
+            m_pcr = pcr;
+            m_pendingPCR = TIMESTAMP_INVALID_VALUE;
+        } else {
+            m_pendingPCR = pcr;
+        }
+    }
+    if (pts == TIMESTAMP_INVALID_VALUE) {
+        if (m_pcr != TIMESTAMP_INVALID_VALUE) {
+            m_timestamp = m_pcr;
+        }
+        return false;
+    }
+    if (m_pcr != TIMESTAMP_INVALID_VALUE && std::abs(diffTimestamp33AMinusB(pts, m_pcr)) > 10 * SECOND) {
+        const auto [pending, inserted] = m_pendingPTS.emplace(pid, pts);
+        const auto confirmed = !inserted && std::abs(diffTimestamp33AMinusB(pts, pending->second)) <= 10 * SECOND;
+        pending->second = pts;
+        if (!confirmed) {
+            m_timestamp = m_pcr;
+            return false;
+        }
+    } else {
+        m_pendingPTS.erase(pid);
+    }
+    m_timestamp = pts;
+    return true;
 }
 
 void TSRContinuityRewriter::process(uint8_t *pkt188) {

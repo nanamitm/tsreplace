@@ -271,7 +271,7 @@ protected:
     bool keepADTSFrame(int64_t pts, int64_t sourceClock) const;
     RGY_ERR holdADTSPacket(const RGYTSPacket *pkt, int64_t pts, int64_t sourceClock);
     RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool dropIncompleteFrame);
-    RGY_ERR writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, int64_t sourceClock);
+    RGY_ERR writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, bool validPTS);
     RGY_ERR flushHeldADTSPES(bool dropIncompleteFrame = false);
     void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
@@ -387,6 +387,7 @@ protected:
     TSRContinuityRewriter m_ccRewriter; // CM カット時の continuity_counter 再構成
     std::unordered_map<uint16_t, TSRPidCutState> m_pidCutState; // PID ごとの PES 出力状態
     bool m_outputStarted; // 出力開始点に達したか
+    TSRSourceClock m_sourceClock; // トリムやカットの判定に使う現在の時刻
     std::vector<uint8_t> m_audioBeforeStart; // 出力開始点に達する前に確定した音声
     decltype(parse_nal_unit_h264_c) *m_parseNalH264; // H.264用のnal unit分解関数へのポインタ
 

@@ -1145,6 +1145,7 @@ TSReplace::TSReplace() :
     m_ccRewriter(),
     m_pidCutState(),
     m_outputStarted(false),
+    m_sourceClock(),
     m_audioBeforeStart(),
     m_parseNalH264(get_parse_nal_unit_h264_func()),
     m_parseNalHevc(get_parse_nal_unit_hevc_func()),
@@ -1814,15 +1815,17 @@ RGY_ERR TSReplace::finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool
 }
 
 // カット対象のPESのパケットを出力する
-RGY_ERR TSReplace::writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, int64_t sourceClock) {
+RGY_ERR TSReplace::writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, bool validPTS) {
     const auto pid = pkt->header.PID;
+    const auto pts = validPTS ? result.pts : TIMESTAMP_INVALID_VALUE;
+    const auto sourceClock = m_sourceClock.timestamp();
     if (isCutADTSAudio(pid)) {
         // 音声はフレーム単位でカットするので、PESが揃ってから出力する。
-        return holdADTSPacket(pkt, result.pts, sourceClock);
+        return holdADTSPacket(pkt, pts, sourceClock);
     }
     auto& state = m_pidCutState[pid];
     if (pkt->header.PayloadStartFlag) {
-        const auto referenceTimestamp = tsrPESCutReferenceTimestamp(result.pts, sourceClock);
+        const auto referenceTimestamp = tsrPESCutReferenceTimestamp(pts, sourceClock);
         auto keepPES = !isCutTimestamp(referenceTimestamp)
             && (tailTrimPTS() == TIMESTAMP_INVALID_VALUE || referenceTimestamp == TIMESTAMP_INVALID_VALUE
                 || diffTimestampTsAMinusB(referenceTimestamp, tailTrimPTS()) < 0);
@@ -2622,7 +2625,6 @@ RGY_ERR TSReplace::restruct() {
     const RGYTS_PAT *pat = nullptr;
     const RGYService *service = nullptr;
     int64_t m_pcr = TIMESTAMP_INVALID_VALUE;
-    int64_t curTimestamp = TIMESTAMP_INVALID_VALUE;
     std::unique_ptr<RGYTSDemuxResult> pmtResult;
     uniqueRGYTSPacket patPacket(nullptr, RGYTSPacketDeleter(nullptr));
 
@@ -2686,11 +2688,10 @@ RGY_ERR TSReplace::restruct() {
             }
 
             // Cutting中に出力開始点を超えたかどうかを判定する
-            if (ret.pts != TIMESTAMP_INVALID_VALUE) {
-                curTimestamp = ret.pts;
-            } else if (const auto pcrCur = m_demuxer->pcr(); pcrCur != TIMESTAMP_INVALID_VALUE) {
-                curTimestamp = pcrCur;
-            }
+            const auto validPTS = m_demuxer->isPIDTargetService(tspkt->header.PID)
+                ? m_sourceClock.update(tspkt->header.PID, ret.pts, ret.pcr)
+                : m_sourceClock.update(tspkt->header.PID, TIMESTAMP_INVALID_VALUE, TIMESTAMP_INVALID_VALUE);
+            const auto curTimestamp = m_sourceClock.timestamp();
 
             // 末尾トリム位置で映像を確定しても、後方の音声PESはまだ読み終えていない。
             if (!tailTrimReached && outputState == TSROutputState::Output
@@ -2727,7 +2728,7 @@ RGY_ERR TSReplace::restruct() {
                         state.tailTrimReached = true;
                         continue;
                     }
-                    if (ret.pts != TIMESTAMP_INVALID_VALUE && diffTimestampTsAMinusB(ret.pts, tailTrimPTS()) >= 0) {
+                    if (validPTS && diffTimestampTsAMinusB(ret.pts, tailTrimPTS()) >= 0) {
                         state.tailTrimPESFound = true;
                     }
                 }
@@ -2757,7 +2758,7 @@ RGY_ERR TSReplace::restruct() {
                         pmtResult = std::make_unique<RGYTSDemuxResult>(std::move(ret));
                     } else if (isCutADTSAudio(tspkt->header.PID)) {
                         // 開始点より前に始まるPESにも、開始点以降のフレームが入っていることがある
-                        if (auto err = holdADTSPacket(tspkt.get(), ret.pts, curTimestamp); err != RGY_ERR_NONE) {
+                        if (auto err = holdADTSPacket(tspkt.get(), validPTS ? ret.pts : TIMESTAMP_INVALID_VALUE, curTimestamp); err != RGY_ERR_NONE) {
                             return err;
                         }
                     }
@@ -2852,7 +2853,7 @@ RGY_ERR TSReplace::restruct() {
                             writePacket(outputPacket);
                         }
                         if (isPES) {
-                            if (auto err = writeCutPES(tspkt.get(), ret, curTimestamp); err != RGY_ERR_NONE) {
+                            if (auto err = writeCutPES(tspkt.get(), ret, validPTS); err != RGY_ERR_NONE) {
                                 return err;
                             }
                         }
@@ -2885,7 +2886,7 @@ RGY_ERR TSReplace::restruct() {
                                 if (!replaceDelayOutputAudioStarted) {
                                     // まだ出力を開始していない音声
                                     const auto audioSampleThreshold = 1024 * TS_TIMEBASE / 48000;
-                                    if (ret.pts != TIMESTAMP_INVALID_VALUE
+                                    if (validPTS
                                         && diffTimestampTsAMinusB(ret.pts, getStartPointPTS() - audioSampleThreshold) >= 0) {
                                         replaceDelayOutputAudioStarted = true; // 出力を開始
                                     } else {
@@ -2894,7 +2895,7 @@ RGY_ERR TSReplace::restruct() {
                                 }
                             }
                             if (isCutPES(tspkt->header.PID)) {
-                                if (auto err = writeCutPES(tspkt.get(), ret, curTimestamp); err != RGY_ERR_NONE) {
+                                if (auto err = writeCutPES(tspkt.get(), ret, validPTS); err != RGY_ERR_NONE) {
                                     return err;
                                 }
                                 outputPkt = false;
