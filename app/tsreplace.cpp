@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <io.h>
 #else
+#include <poll.h>
 #include <unistd.h>
 #endif
 #include <filesystem>
@@ -1494,6 +1495,45 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     return RGY_ERR_NONE;
 }
 
+// パイプのデータ待ちをstdio内部でブロックさせず、終了要求を定期的に確認する。
+int64_t TSReplace::readInput(uint8_t *buffer, size_t size) {
+#if defined(_WIN32) || defined(_WIN64)
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(m_fpTSIn.get())));
+    if (GetFileType(handle) == FILE_TYPE_PIPE) {
+        while (!m_inputAbort) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr)) {
+                return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+            }
+            if (available == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            }
+            DWORD bytesRead = 0;
+            if (!ReadFile(handle, buffer, static_cast<DWORD>((std::min)(size, static_cast<size_t>(available))), &bytesRead, nullptr)) {
+                return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+            }
+            return bytesRead;
+        }
+        return 0;
+    }
+    const auto bytesRead = _fread_nolock(buffer, 1, size, m_fpTSIn.get());
+    return bytesRead != 0 ? static_cast<int64_t>(bytesRead) : ferror(m_fpTSIn.get()) ? -1 : 0;
+#else
+    const int fd = fileno(m_fpTSIn.get());
+    while (!m_inputAbort) {
+        pollfd input = { fd, POLLIN, 0 };
+        const int ready = poll(&input, 1, 16);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) return -1;
+        const auto bytesRead = read(fd, buffer, size);
+        if (bytesRead < 0 && errno == EINTR) continue;
+        return bytesRead;
+    }
+    return 0;
+#endif
+}
+
 RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
     if ((m_encoder || m_encoderPath.length() > 0) && !m_queueInputEncoder) {
         m_queueInputEncoder = std::make_unique<RGYQueueBuffer>();
@@ -1517,8 +1557,8 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
     if (!m_threadInputTS) {
         m_threadInputTS = std::make_unique<std::thread>([&]() {
             std::vector<uint8_t> readBuffer(m_fileTSBufSize);
-            size_t bytes_read = 0;
-            while (!m_inputAbort && (bytes_read = _fread_nolock(readBuffer.data(), 1, readBuffer.size(), m_fpTSIn.get())) != 0) {
+            int64_t bytes_read = 0;
+            while (!m_inputAbort && (bytes_read = readInput(readBuffer.data(), readBuffer.size())) > 0) {
                 // 事前解析が終わったらキューを破棄してこれ以上転送しないようにする
                 if (m_queueInputPreAnalysis && m_preAnalysisFin) {
                     m_queueInputPreAnalysis.reset();
@@ -1562,7 +1602,7 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
                     }
                 }
             }
-            if (ferror(m_fpTSIn.get())) {
+            if (bytes_read < 0) {
                 AddMessage(RGY_LOG_ERROR, _T("Failed to read input.\n"));
                 m_inputError = true;
             }

@@ -266,6 +266,7 @@ protected:
     RGY_ERR initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets);
     EncoderType getEncoderType();
     RGY_ERR initEncoder();
+    int64_t readInput(uint8_t *buffer, size_t size);
     RGY_ERR readTS(std::vector<uniqueRGYTSPacket>& packetBuffer);
     RGY_ERR truncateOutput();       // 出力先の既存のファイルの内容を破棄する
     RGY_ERR initOutputThread();     // ファイル出力用の非同期書き込みスレッドを初期化する

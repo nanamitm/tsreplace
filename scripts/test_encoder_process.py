@@ -83,9 +83,9 @@ class Tester:
             process.stdout.close()
         return self.wait(process)
 
-    def wait(self, process):
+    def wait(self, process, timeout=TIMEOUT):
         try:
-            return process.wait(TIMEOUT)
+            return process.wait(timeout)
         except subprocess.TimeoutExpired:
             if sys.platform == "win32":
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -118,6 +118,33 @@ class Tester:
 
     def test_missing_encoder(self):
         assert self.encode("normal", self.video, encoder=[self.root / "missing"]) not in (0, -13)
+
+    def test_live_input_stop(self):
+        """入力パイプが開いたままでも、置換映像のEOFで終了できる。"""
+        self.output.unlink(missing_ok=True)
+        with open(self.root / "live-input.log", "wb") as log:
+            process = subprocess.Popen([str(a) for a in (self.exe, "-i", "-", "-r", self.short,
+                                       "-o", self.output, "--end-at-replace-eof")],
+                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, bufsize=0)
+        def feed():
+            try:
+                data = memoryview(self.input.read_bytes()[:5 * 1024 * 1024])
+                while data:
+                    data = data[process.stdin.write(data):]
+            except (BrokenPipeError, OSError):
+                pass
+            # EOFは送らない。受信終了後も接続が残っている入力を再現する。
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+        try:
+            assert self.wait(process, 10) == 0
+            assert 20 < len(Output(self.output.read_bytes()).video()) < 40
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            thread.join(2)
+            process.stdin.close()
 
     def test_arguments(self):
         args = ["", "a b", 'say "hi"', "C:\\dir\\", "C:\\my dir\\", '\\"', '\\\\"x\\\\', "a\\b", "%PATH%", "映像", "-v", "--version", "-h"]
