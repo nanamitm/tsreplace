@@ -266,6 +266,7 @@ protected:
     RGY_ERR initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets);
     EncoderType getEncoderType();
     RGY_ERR initEncoder();
+    int64_t readInput(uint8_t *buffer, size_t size);
     RGY_ERR readTS(std::vector<uniqueRGYTSPacket>& packetBuffer);
     RGY_ERR truncateOutput();       // 出力先の既存のファイルの内容を破棄する
     RGY_ERR initOutputThread();     // ファイル出力用の非同期書き込みスレッドを初期化する
@@ -406,6 +407,10 @@ protected:
     std::unique_ptr<RGYPipeProcess> m_encoder; // エンコーダプロセス
     std::thread m_encThreadOut; // エンコーダからの標準出力を読み取り m_videoReplace に転送するスレッド
     std::thread m_encThreadErr; // エンコーダからの標準エラー出力を読み取るスレッド
+    std::atomic<bool> m_encoderSendDone{true};
+    std::atomic<bool> m_encoderOutDone{true};
+    std::atomic<bool> m_encoderErrDone{true};
+    std::atomic<uint64_t> m_encoderProgress{0}; // エンコーダへの入力・エンコーダからの出力の進捗。終了待ちで停止を判定する
     std::unique_ptr<RGYQueueBuffer> m_encQueueOut; // エンコーダ → m_videoReplace への転送用
 
     // 置換遅延関連

@@ -44,6 +44,9 @@ typedef unsigned long long ULONGLONG;
 #define WINAPI
 #endif
 
+// Defined by the tsreplace core (rgy_pipe_linux.cpp): signals the process group of every running external encoder.
+void rgy_pipe_signal_process_groups(int sig);
+
 namespace tsr {
 namespace fs = std::filesystem;
 using NativeChar = char;
@@ -365,7 +368,9 @@ private:
 
 // ---- Host process ----
 constexpr DWORD timeoutExitCode = 124;
-// The Host and its encoder share a process group, which terminateHost() kills as a whole.
+// The Host and the built-in encoder share a process group, which terminateHost() kills as a whole.
+// An external encoder runs in a process group of its own, so that its descendants can be killed with it,
+// and terminateHost() kills that group separately.
 inline bool ownChildren() {
     if (getpgrp() != getpid() && setpgid(0, 0) != 0) return false;
     // systemd stops a service by signalling all of its processes at once. The recording still has to be
@@ -375,6 +380,7 @@ inline bool ownChildren() {
     return true;
 }
 inline void terminateHost(DWORD code) {
+    ::rgy_pipe_signal_process_groups(SIGKILL);
     if (getpgrp() == getpid()) kill(0, SIGKILL);
     _exit(static_cast<int>(code));
 }

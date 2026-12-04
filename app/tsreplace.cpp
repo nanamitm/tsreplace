@@ -34,6 +34,8 @@
 #include <fcntl.h>
 #include <io.h>
 #else
+#include <csignal>
+#include <poll.h>
 #include <unistd.h>
 #endif
 #include <filesystem>
@@ -1202,6 +1204,26 @@ RGY_ERR TSReplace::close() {
     } else if (m_encoder) {
         m_encoder->stdInFpClose();
     }
+    if (m_encoder) {
+        // 残りのフレームを出力中のエンコーダは待ち、入出力が5秒間進まない場合に止まっているとみなす。
+        // 標準エラー出力は、止まったまま進捗表示だけを続けるエンコーダがありうるため含めない。
+        constexpr auto stallLimit = std::chrono::seconds(5);
+        auto progress = m_encoderProgress.load();
+        auto deadline = std::chrono::steady_clock::now() + stallLimit;
+        while (m_encoder->processAlive() || !m_encoderSendDone || !m_encoderOutDone || !m_encoderErrDone) {
+            const auto now = std::chrono::steady_clock::now();
+            if (const auto current = m_encoderProgress.load(); current != progress) {
+                progress = current;
+                deadline = now + stallLimit;
+            } else if (now >= deadline) {
+                AddMessage(RGY_LOG_ERROR, _T("Encoder made no progress for 5 seconds while stopping; terminating its processes.\n"));
+                m_encoder->terminate();
+                sts = RGY_ERR_RUN_PROCESS;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    }
     if (m_encThreadOut.joinable()) {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread for encoder stdout.\n"));
         m_encThreadOut.join();
@@ -1235,7 +1257,8 @@ RGY_ERR TSReplace::close() {
     m_queueInputReplace.reset();
 
     if (m_encoder) {
-        sts = (RGY_ERR)m_encoder->waitAndGetExitCode();
+        const auto encoderStatus = (RGY_ERR)m_encoder->waitAndGetExitCode();
+        if (sts == RGY_ERR_NONE) sts = encoderStatus;
         m_encoder->close();
         AddMessage(RGY_LOG_DEBUG, _T("Close Encoder.\n"));
         m_encoder.reset();
@@ -1494,6 +1517,45 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     return RGY_ERR_NONE;
 }
 
+// パイプのデータ待ちをstdio内部でブロックさせず、終了要求を定期的に確認する。
+int64_t TSReplace::readInput(uint8_t *buffer, size_t size) {
+#if defined(_WIN32) || defined(_WIN64)
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(m_fpTSIn.get())));
+    if (GetFileType(handle) == FILE_TYPE_PIPE) {
+        while (!m_inputAbort) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr)) {
+                return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+            }
+            if (available == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                continue;
+            }
+            DWORD bytesRead = 0;
+            if (!ReadFile(handle, buffer, static_cast<DWORD>((std::min)(size, static_cast<size_t>(available))), &bytesRead, nullptr)) {
+                return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+            }
+            return bytesRead;
+        }
+        return 0;
+    }
+    const auto bytesRead = _fread_nolock(buffer, 1, size, m_fpTSIn.get());
+    return bytesRead != 0 ? static_cast<int64_t>(bytesRead) : ferror(m_fpTSIn.get()) ? -1 : 0;
+#else
+    const int fd = fileno(m_fpTSIn.get());
+    while (!m_inputAbort) {
+        pollfd input = { fd, POLLIN, 0 };
+        const int ready = poll(&input, 1, 16);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) return -1;
+        const auto bytesRead = read(fd, buffer, size);
+        if (bytesRead < 0 && errno == EINTR) continue;
+        return bytesRead;
+    }
+    return 0;
+#endif
+}
+
 RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
     if ((m_encoder || m_encoderPath.length() > 0) && !m_queueInputEncoder) {
         m_queueInputEncoder = std::make_unique<RGYQueueBuffer>();
@@ -1517,8 +1579,8 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
     if (!m_threadInputTS) {
         m_threadInputTS = std::make_unique<std::thread>([&]() {
             std::vector<uint8_t> readBuffer(m_fileTSBufSize);
-            size_t bytes_read = 0;
-            while (!m_inputAbort && (bytes_read = _fread_nolock(readBuffer.data(), 1, readBuffer.size(), m_fpTSIn.get())) != 0) {
+            int64_t bytes_read = 0;
+            while (!m_inputAbort && (bytes_read = readInput(readBuffer.data(), readBuffer.size())) > 0) {
                 // 事前解析が終わったらキューを破棄してこれ以上転送しないようにする
                 if (m_queueInputPreAnalysis && m_preAnalysisFin) {
                     m_queueInputPreAnalysis.reset();
@@ -1562,7 +1624,7 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
                     }
                 }
             }
-            if (ferror(m_fpTSIn.get())) {
+            if (bytes_read < 0) {
                 AddMessage(RGY_LOG_ERROR, _T("Failed to read input.\n"));
                 m_inputError = true;
             }
@@ -2630,6 +2692,7 @@ RGY_ERR TSReplace::initEncoder() {
     m_encQueueOut = std::make_unique<RGYQueueBuffer>();
 
     // エンコーダーに転送するスレッドを起動
+    m_encoderSendDone = false;
     m_threadSendEncoder = std::make_unique<std::thread>([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to send input ts to encoder.\n"));
         std::vector<uint8_t> readBuffer(1 * 1024 * 1024);
@@ -2644,17 +2707,22 @@ RGY_ERR TSReplace::initEncoder() {
                 AddMessage(RGY_LOG_WARN, _T("Encoder stopped reading before the end of input.\n"));
                 m_encoder->stdInFpClose();
                 encoderClosed = true;
+            } else {
+                m_encoderProgress++;
             }
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder input EOF.\n"));
         m_encoder->stdInFpClose();
+        m_encoderSendDone = true;
     });
 
+    m_encoderOutDone = false;
     m_encThreadOut = std::thread([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to receive encoded data from encoder.\n"));
         std::vector<uint8_t> buffer;
         while (m_encoder->stdOutRead(buffer) >= 0) {
             if (buffer.size() > 0) {
+                m_encoderProgress++;
                 m_encQueueOut->pushData(buffer.data(), buffer.size(), std::numeric_limits<int>::max());
                 buffer.clear();
             }
@@ -2666,8 +2734,10 @@ RGY_ERR TSReplace::initEncoder() {
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder stdout EOF.\n"));
         m_encQueueOut->setEOF();
+        m_encoderOutDone = true;
     });
 
+    m_encoderErrDone = false;
     m_encThreadErr = std::thread([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to receive messages from encoder.\n"));
         std::vector<uint8_t> buffer;
@@ -2685,6 +2755,7 @@ RGY_ERR TSReplace::initEncoder() {
             buffer.clear();
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder stderr EOF.\n"));
+        m_encoderErrDone = true;
     });
 
     AddMessage(RGY_LOG_DEBUG, _T("Create demuxer to demux data from encoder.\n"));
@@ -3465,9 +3536,32 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     return 1;
 }
 
+#if !(defined(_WIN32) || defined(_WIN64))
+// エンコーダは自身のプロセスグループで動作し、端末からのCtrl+C等を直接受け取らないため、転送してから終了する。
+static void forwardTerminationSignal(int sig) {
+    rgy_pipe_signal_process_groups(sig);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void installTerminationSignalForwarding() {
+    for (int sig : { SIGINT, SIGTERM, SIGHUP }) {
+        struct sigaction current = {};
+        // nohup等で無視する設定になっている場合は、その設定を維持する。
+        if (sigaction(sig, nullptr, &current) == 0 && current.sa_handler == SIG_IGN) continue;
+        struct sigaction action = {};
+        action.sa_handler = forwardTerminationSignal;
+        sigemptyset(&action.sa_mask);
+        sigaction(sig, &action, nullptr);
+    }
+}
+#endif
+
 int runTSReplaceCLI(const int argc, const TCHAR **argv) {
 #if defined(_WIN32) || defined(_WIN64)
     _tsetlocale(LC_CTYPE, _T(".UTF8"));
+#else
+    installTerminationSignalForwarding();
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
     //log-levelの取得
