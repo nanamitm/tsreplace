@@ -9,6 +9,8 @@ on:
       - 'scripts/test_static_cli.py'
       - 'scripts/test_recording_host.py'
       - 'scripts/test_internal_encoder_eof.py'
+      - 'scripts/test_encoder_process.py'
+      - 'scripts/test_replace_output.py'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
     paths:
@@ -18,6 +20,8 @@ on:
       - 'scripts/test_static_cli.py'
       - 'scripts/test_recording_host.py'
       - 'scripts/test_internal_encoder_eof.py'
+      - 'scripts/test_encoder_process.py'
+      - 'scripts/test_replace_output.py'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
 
@@ -80,6 +84,10 @@ jobs:
           cmake --build Write_TSReplac/build/linux
       - name: Test plugin ABI and processes
         run: ctest --test-dir Write_TSReplac/build/linux --output-on-failure
+      - name: Test external encoder and interruptible shutdown
+        run: >-
+          python3 scripts/test_encoder_process.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/encoder-process-test
       - name: Test recordings with the CPU encoder
         run: >-
           python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
