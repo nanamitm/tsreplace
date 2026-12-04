@@ -63,6 +63,11 @@ static int64_t diffTimestampTsAMinusB(int64_t a, int64_t b) {
     return diff;
 }
 
+// PTSにオフセットを加え、33bitの範囲に収める
+static int64_t addTimestampOffset(const int64_t ts, const int64_t offset) {
+    return (ts == TIMESTAMP_INVALID_VALUE) ? ts : ((ts + offset) & (WRAP_AROUND_VALUE - 1));
+}
+
 // 90kHz の相対時刻を、符号付きの時:分:秒.msへ変換する。
 static tstring formatTimestampOffset(int64_t timestamp) {
     constexpr int64_t TIMESTAMP_TIMEBASE = 90000;
@@ -2139,9 +2144,9 @@ int64_t TSReplace::getStartPointPTS() const {
         return m_replaceFirstPTS;
     }
     switch (m_startPoint) {
-    case TSRReplaceStartPoint::FirstPacket:    return m_vidFirstPacketPTS + m_replaceDelay;
-    case TSRReplaceStartPoint::FirstFrame:     return m_vidFirstFramePTS + m_replaceDelay;
-    case TSRReplaceStartPoint::KeyframPts:     return m_vidFirstKeyPTS + m_replaceDelay;
+    case TSRReplaceStartPoint::FirstPacket:    return addTimestampOffset(m_vidFirstPacketPTS, m_replaceDelay);
+    case TSRReplaceStartPoint::FirstFrame:     return addTimestampOffset(m_vidFirstFramePTS, m_replaceDelay);
+    case TSRReplaceStartPoint::KeyframPts:     return addTimestampOffset(m_vidFirstKeyPTS, m_replaceDelay);
     }
     return TIMESTAMP_INVALID_VALUE;
 }
@@ -2215,7 +2220,7 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     // 先頭トリム指定時はその絶対PTSをそのまま使う。未指定なら従来通り(最初に時刻を取得できたパケット + replace-delay)。
     m_startTimestampSrc = (headTrimPTS() != TIMESTAMP_INVALID_VALUE)
         ? headTrimPTS()
-        : m_vidFirstPacketPTS + m_replaceDelay;
+        : addTimestampOffset(m_vidFirstPacketPTS, m_replaceDelay);
     // 読み込み側に解析の終了を通知
     m_preAnalysisFin = true;
     originalTS.reset();
@@ -2574,7 +2579,7 @@ RGY_ERR TSReplace::restruct() {
 
             if (outputState == TSROutputState::Cutting) {
                 if (curTimestamp == TIMESTAMP_INVALID_VALUE  // まだ開始点が決められないので、解析のみ行い出力はしない
-                    || curTimestamp < m_startTimestampSrc) { // まだ開始点に達していないので、解析のみ行い出力はしない
+                    || diffTimestampTsAMinusB(curTimestamp, m_startTimestampSrc) < 0) { // まだ開始点に達していないので、解析のみ行い出力はしない
                     if (ret.type == RGYTSPacketType::PAT) {
                         pat = m_demuxer->pat();
                         patPacket = std::move(tspkt);
@@ -2680,7 +2685,7 @@ RGY_ERR TSReplace::restruct() {
                                 //AddMessage(RGY_LOG_INFO, _T("First Video PTS:     %11lld\n"), m_vidFirstFramePTS);
                             }
                             if (m_vidFirstTimestampOut == TIMESTAMP_INVALID_VALUE) {
-                                if (getStartPointPTS() <= ret.pts) { // どちらもsource時間軸
+                                if (ret.pts != TIMESTAMP_INVALID_VALUE && diffTimestampTsAMinusB(ret.pts, getStartPointPTS()) >= 0) { // どちらもsource時間軸
                                     m_vidDTSOutMax = m_vidFirstTimestampOut = mapToOutput(getStartPointPTS());
                                 }
                             }
