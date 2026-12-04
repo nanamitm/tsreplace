@@ -64,6 +64,11 @@ static int64_t diffTimestampTsAMinusB(int64_t a, int64_t b) {
     return diff;
 }
 
+// PTSにオフセットを加え、33bitの範囲に収める
+static int64_t addTimestampOffset(const int64_t ts, const int64_t offset) {
+    return (ts == TIMESTAMP_INVALID_VALUE) ? ts : ((ts + offset) & (WRAP_AROUND_VALUE - 1));
+}
+
 // 90kHz の相対時刻を、符号付きの時:分:秒.msへ変換する。
 static tstring formatTimestampOffset(int64_t timestamp) {
     constexpr int64_t TIMESTAMP_TIMEBASE = 90000;
@@ -201,6 +206,7 @@ TSReplaceVideo::TSReplaceVideo(std::shared_ptr<RGYLog> log) :
     m_hevcMp42AnnexbBuffer(),
     m_packets(),
     m_firstPTSFrame(TIMESTAMP_INVALID_VALUE),
+    m_lastDTS(AV_NOPTS_VALUE),
     m_firstPTSVideoAudioStreams(TIMESTAMP_INVALID_VALUE),
     m_inputQueue(nullptr) {
 
@@ -812,7 +818,7 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        const auto stream_media_type = m_Demux.format.formatCtx->streams[m_Demux.video.index]->codecpar->codec_type;
+        const auto stream_media_type = m_Demux.format.formatCtx->streams[pkt->stream_index]->codecpar->codec_type;
         if (m_firstPTSVideoAudioStreams == TIMESTAMP_INVALID_VALUE
             && pkt->pts != AV_NOPTS_VALUE
             && (stream_media_type == AVMEDIA_TYPE_VIDEO || stream_media_type == AVMEDIA_TYPE_AUDIO)) {
@@ -911,6 +917,23 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
     return { AVERROR_EOF, nullptr };
 }
 
+RGY_ERR TSReplaceVideo::fixPacketTimestamps(AVPacket *pkt) {
+    if (pkt->pts == AV_NOPTS_VALUE && m_lastDTS == AV_NOPTS_VALUE) {
+        AddMessage(RGY_LOG_ERROR, _T("Replace video has no timestamps, please use a container with timestamps (mp4, mkv, ts, etc.).\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+    if (pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE) {
+        pkt->dts = m_lastDTS + 1;
+    }
+    if (pkt->pts == AV_NOPTS_VALUE) {
+        pkt->pts = pkt->dts;
+    } else if (pkt->dts == AV_NOPTS_VALUE) {
+        pkt->dts = pkt->pts;
+    }
+    m_lastDTS = pkt->dts;
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR TSReplaceVideo::fillPackets() {
     {
         auto [err, pkt] = getSample();
@@ -939,6 +962,11 @@ RGY_ERR TSReplaceVideo::fillPackets() {
             } else {
                 m_packets.push_back(std::move(pkt2));
             }
+        }
+    }
+    for (auto& pkt : m_packets) {
+        if (auto err = fixPacketTimestamps(pkt.get()); err != RGY_ERR_NONE) {
+            return err;
         }
     }
     return RGY_ERR_NONE;
@@ -1137,14 +1165,21 @@ RGY_ERR TSReplace::close() {
             m_threadOutputTS->join();
         }
         m_threadOutputTS.reset();
-        if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
-            sts = err;
-        }
     }
     m_queueOutput.reset();
 
     m_fpTSIn.reset();
-    m_fpTSOut.reset();
+    if (auto fp = m_fpTSOut.release(); fp != nullptr) {
+        // バッファに残ったデータはここで書き込まれるので、その結果も確認する
+        const bool flushFailed = fflush(fp) != 0 || ferror(fp) != 0;
+        const bool closeFailed = fclose(fp) != 0;
+        if ((flushFailed || closeFailed) && m_outputError.exchange(RGY_ERR_OUT_OF_RESOURCES) == RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
+        }
+    }
+    if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
+        sts = err;
+    }
     if (m_copyFileTs
         && _tcscmp(m_fileOut.c_str(), _T("-")) != 0
         && _tcscmp(m_fileTS.c_str(), _T("-")) != 0
@@ -1482,6 +1517,7 @@ RGY_ERR TSReplace::initOutputThread() {
                 continue;
             }
             if (_fwrite_nolock(writeBuffer.data(), 1, (size_t)bytes_read, m_fpTSOut.get()) != (size_t)bytes_read) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
                 m_outputError = RGY_ERR_OUT_OF_RESOURCES;
                 break;
             }
@@ -1536,6 +1572,9 @@ RGY_ERR TSReplace::writePacket(RGYTSPacket *pkt) {
     // 標準出力ではキューもスレッドも作らず、従来どおり即時に書き込む。
     if (m_outputIsPipe) {
         if (_fwrite_nolock(pkt->data(), 1, pkt->datasize(), m_fpTSOut.get()) != pkt->datasize()) {
+            if (m_outputError.exchange(RGY_ERR_OUT_OF_RESOURCES) == RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
+            }
             return RGY_ERR_OUT_OF_RESOURCES;
         }
         return RGY_ERR_NONE;
@@ -1722,6 +1761,33 @@ uint8_t TSReplace::getvideoDecCtrlEncodeFormat(const int height) {
     }
 }
 
+// PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成するので、空いているPIDを探す
+void TSReplace::updatePcrPID() {
+    if (m_passthroughVideo) {
+        return; // 映像のPIDをそのまま出力するので、PCRも元のPIDに残る
+    }
+    const auto service = m_demuxer->service();
+    if (!service) {
+        return;
+    }
+    if (service->pidPcr != service->vid.stream.pid) {
+        m_pcrPIDReplace = 0;
+        return;
+    }
+    if (m_pcrPIDReplace && !m_demuxer->isPIDExists(m_pcrPIDReplace)) {
+        return;
+    }
+    m_pcrPIDReplace = 0;
+    const auto pcr_pid_high = std::max((service->vid.stream.pid & 0xff00), 0x0100);
+    for (auto pcr_pid = pcr_pid_high + 0xff; pcr_pid > pcr_pid_high; pcr_pid--) {
+        if (!m_demuxer->isPIDExists(pcr_pid)) {
+            m_pcrPIDReplace = pcr_pid;
+            AddMessage(RGY_LOG_INFO, _T("pcr pid 0x%04x (%d) -> 0x%04x (%d).\n"), service->pidPcr, service->pidPcr, m_pcrPIDReplace, m_pcrPIDReplace);
+            break;
+        }
+    }
+}
+
 RGY_ERR TSReplace::writeReplacedPCR(const uint64_t pcr) {
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
@@ -1899,9 +1965,13 @@ void TSReplace::pushPESPTS(std::vector<uint8_t>& buf, const int64_t pts, const u
     buf.push_back((uint8_t)(b & 0xff));
 }
 
-bool TSReplace::isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_t size) {
+// 先頭のNALがAUDの場合、スタートコードを含むその長さを返す。AUDでなければ0を返す。
+int TSReplace::getFirstAudLength(const bool isHEVC, const uint8_t *ptr, const int size) {
     static uint8_t NAL_START_CODE_3[3] = { 0x00, 0x00, 0x01 };
     static uint8_t NAL_START_CODE_4[4] = { 0x00, 0x00, 0x00, 0x01 };
+    if (size < 10) { // スタートコード + AUD + 次のスタートコードが収まらない
+        return 0;
+    }
     int pos = 0;
     if (memcmp(ptr, NAL_START_CODE_3, sizeof(NAL_START_CODE_3)) == 0) {
         pos = 3;
@@ -1909,15 +1979,15 @@ bool TSReplace::isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_
         pos = 4;
     }
     if (pos) {
-        if (isHEVC) {
-            const uint8_t nal_type = (ptr[pos] & 0x7f) >> 1;
-            return nal_type == NALU_HEVC_AUD;
-        } else {
-            const uint8_t nal_type = (ptr[pos] & 0x1f);
-            return nal_type == NALU_H264_AUD;
+        const bool isAud = (isHEVC) ? ((ptr[pos] & 0x7f) >> 1) == NALU_HEVC_AUD : (ptr[pos] & 0x1f) == NALU_H264_AUD;
+        const int len = pos + (isHEVC ? 3 : 2);
+        if (isAud
+            && (memcmp(ptr + len, NAL_START_CODE_3, sizeof(NAL_START_CODE_3)) == 0
+                || (len + (int)sizeof(NAL_START_CODE_4) <= size && memcmp(ptr + len, NAL_START_CODE_4, sizeof(NAL_START_CODE_4)) == 0))) {
+            return len;
         }
     }
-    return false;
+    return 0;
 }
 
 uint8_t TSReplace::getAudValue(const AVPacket *pkt) const {
@@ -1990,7 +2060,7 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
     // 最後に出力した置換映像のPTSを記録 (EOF時の終了しきい値計算用)
     m_lastReplaceVidPTSOut = pts;
 
-    int add_aud_len = (addAud) ? ((replaceToHEVC) ? 7 : 6) : 0;
+    const int add_aud_len = (addAud) ? ((replaceToHEVC) ? 7 : 6) : 0;
     const  uint8_t *header = nullptr;
     int add_header_len = 0;
     if (addHeader) {
@@ -2001,16 +2071,50 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
         }
     }
 
+    if (avpkt->size <= 0) {
+        return RGY_ERR_NONE;
+    }
+    // ヘッダが1パケットに収まらないこともあるので、PES全体を組み立ててからTSパケットに分割する
+    static const uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
+    std::vector<uint8_t> pes;
+    pes.reserve(19 + add_aud_len + add_header_len + avpkt->size);
+    pes.insert(pes.end(), PES_START_CODE, PES_START_CODE + sizeof(PES_START_CODE));
+    pes.push_back(vidStreamID); // stream id
+    pes.push_back(0);
+    pes.push_back(0);
+    pes.push_back(0x80);
+    pes.push_back(addDts ? (0x80 | 0x40) : 0x80);
+    pes.push_back(addDts ? 10 : 5); // pes_header_len
+    if (addDts) {
+        pushPESPTS(pes, pts, 0x30);
+        pushPESPTS(pes, dts, 0x10);
+    } else {
+        pushPESPTS(pes, pts, 0x20);
+    }
+    if (add_aud_len > 0) {
+        static const uint8_t NAL_START_CODE[4] = { 0x00, 0x00, 0x00, 0x01 };
+        pes.insert(pes.end(), NAL_START_CODE, NAL_START_CODE + sizeof(NAL_START_CODE));
+        if (replaceToHEVC) {
+            pes.push_back(NALU_HEVC_AUD << 1);
+            pes.push_back(0x01);
+        } else {
+            pes.push_back(NALU_H264_AUD);
+        }
+        pes.push_back((getAudValue(avpkt) << 5) | 0x10);
+    }
+    // AUDは先頭になければならないので、すでにAUDがある場合、ヘッダはその直後に追加する
+    const int orig_aud_len = (add_header_len > 0 && has_aud) ? getFirstAudLength(replaceToHEVC, avpkt->data, avpkt->size) : 0;
+    pes.insert(pes.end(), avpkt->data, avpkt->data + orig_aud_len);
+    if (add_header_len > 0) {
+        pes.insert(pes.end(), header, header + add_header_len);
+    }
+    pes.insert(pes.end(), avpkt->data + orig_aud_len, avpkt->data + avpkt->size);
+
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
-    for (int i = 0; i < avpkt->size; ) {
-        const int pes_header_len = (i > 0) ? 0 : (14 + (addDts ? 5 : 0));
-        const int min_adaption_len = (false /*無効化*/ && i == 0 && isKey) ? 2 : 0;
-        int len = std::min(184 - min_adaption_len, avpkt->size + pes_header_len + add_aud_len + add_header_len - i);
-        if (pes_header_len + add_aud_len + add_header_len + min_adaption_len > 184) {
-            AddMessage(RGY_LOG_ERROR, _T("Header size %d is too long, unsupported!\n"), add_header_len);
-            return RGY_ERR_UNSUPPORTED;
-        }
+    const int pesSize = (int)pes.size();
+    for (int i = 0; i < pesSize; ) {
+        const int len = std::min(184, pesSize - i);
         m_vidCounter = (m_vidCounter + 1) & 0x0f;
 
         pkt.packet.clear();
@@ -2025,41 +2129,8 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
                 pkt.packet.insert(pkt.packet.end(), 182 - len, 0xff);
             }
         }
-        if (pes_header_len > 0) {
-            static uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
-            pkt.packet.insert(pkt.packet.end(), PES_START_CODE, PES_START_CODE + sizeof(PES_START_CODE));
-            pkt.packet.push_back(vidStreamID); // stream id
-            pkt.packet.push_back(0);
-            pkt.packet.push_back(0);
-            pkt.packet.push_back(0x80);
-            pkt.packet.push_back(addDts ? (0x80 | 0x40) : 0x80);
-            pkt.packet.push_back(addDts ? 10 : 5); // pes_header_len
-            if (addDts) {
-                pushPESPTS(pkt.packet, pts, 0x30);
-                pushPESPTS(pkt.packet, dts, 0x10);
-            } else {
-                pushPESPTS(pkt.packet, pts, 0x20);
-            }
-        }
-        if (add_aud_len > 0) {
-            static uint8_t NAL_START_CODE[4] = { 0x00, 0x00, 0x00, 0x01 };
-            pkt.packet.insert(pkt.packet.end(), NAL_START_CODE, NAL_START_CODE + sizeof(NAL_START_CODE));
-            if (replaceToHEVC) {
-                pkt.packet.push_back(NALU_HEVC_AUD << 1);
-                pkt.packet.push_back(0x01);
-            } else {
-                pkt.packet.push_back(NALU_H264_AUD);
-            }
-            pkt.packet.push_back((getAudValue(avpkt) << 5) | 0x10);
-        }
-        if (add_header_len > 0) {
-            pkt.packet.insert(pkt.packet.end(), header, header + add_header_len);
-        }
-
-        pkt.packet.insert(pkt.packet.end(), avpkt->data + i, avpkt->data + i + len - pes_header_len - add_aud_len - add_header_len);
-        i += (len - pes_header_len - add_aud_len - add_header_len);
-        add_aud_len = 0;
-        add_header_len = 0;
+        pkt.packet.insert(pkt.packet.end(), pes.begin() + i, pes.begin() + i + len);
+        i += len;
         writePacket(&pkt);
     }
     return RGY_ERR_NONE;
@@ -2154,9 +2225,9 @@ int64_t TSReplace::getStartPointPTS() const {
         return m_replaceFirstPTS;
     }
     switch (m_startPoint) {
-    case TSRReplaceStartPoint::FirstPacket:    return m_vidFirstPacketPTS + m_replaceDelay;
-    case TSRReplaceStartPoint::FirstFrame:     return m_vidFirstFramePTS + m_replaceDelay;
-    case TSRReplaceStartPoint::KeyframPts:     return m_vidFirstKeyPTS + m_replaceDelay;
+    case TSRReplaceStartPoint::FirstPacket:    return addTimestampOffset(m_vidFirstPacketPTS, m_replaceDelay);
+    case TSRReplaceStartPoint::FirstFrame:     return addTimestampOffset(m_vidFirstFramePTS, m_replaceDelay);
+    case TSRReplaceStartPoint::KeyframPts:     return addTimestampOffset(m_vidFirstKeyPTS, m_replaceDelay);
     }
     return TIMESTAMP_INVALID_VALUE;
 }
@@ -2216,18 +2287,7 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     m_vidPIDReplace = service->vid.stream.pid;
     AddMessage(RGY_LOG_INFO, _T("Target service ID %d, replace vid pid: 0x%04x (%d).\n"), service->programNumber, m_vidPIDReplace, m_vidPIDReplace);
 
-    if (service->pidPcr == service->vid.stream.pid) {
-        // PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成する
-        // 空いているPIDを探す
-        auto pcr_pid_high = std::max((service->vid.stream.pid & 0xff00), 0x0100);
-        for (auto pcr_pid = pcr_pid_high + 0xff; pcr_pid > pcr_pid_high; pcr_pid--) {
-            if (!m_demuxer->isPIDExists(pcr_pid)) {
-                m_pcrPIDReplace = pcr_pid;
-                AddMessage(RGY_LOG_INFO, _T("pcr pid 0x%04x (%d) -> 0x%04x (%d).\n"), service->pidPcr, service->pidPcr, m_pcrPIDReplace, m_pcrPIDReplace);
-                break;
-            }
-        }
-    }
+    updatePcrPID();
 
     // 映像の先頭の時刻を検出
     AddMessage(RGY_LOG_DEBUG, _T("Start input ts preanalysis.\n"));
@@ -2248,7 +2308,7 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     // 先頭トリム指定時はその絶対PTSをそのまま使う。未指定なら従来通り(最初に時刻を取得できたパケット + replace-delay)。
     m_startTimestampSrc = (headTrimPTS() != TIMESTAMP_INVALID_VALUE)
         ? headTrimPTS()
-        : m_vidFirstPacketPTS + m_replaceDelay;
+        : addTimestampOffset(m_vidFirstPacketPTS, m_replaceDelay);
     // 読み込み側に解析の終了を通知
     m_preAnalysisFin = true;
     originalTS.reset();
@@ -2509,6 +2569,12 @@ RGY_ERR TSReplace::restruct() {
                     if (auto flushErr = flushHeldADTSPES(tailTrimPTS() != TIMESTAMP_INVALID_VALUE); flushErr != RGY_ERR_NONE) {
                         return flushErr;
                     }
+                    // 最後のPAT/PMT/PCRより後に届いた映像の分を出力する
+                    if (!tailTrimReached && outputState == TSROutputState::Output && pat) {
+                        if (auto videoErr = writeReplacedVideo(); (videoErr != RGY_ERR_NONE && videoErr != RGY_ERR_MORE_DATA)) {
+                            return videoErr;
+                        }
+                    }
                     // An internal encoder consumes exactly this input. At natural
                     // input EOF there may still be reordered/delayed video packets
                     // beyond the last source DTS. Drain them before close() drops
@@ -2528,6 +2594,9 @@ RGY_ERR TSReplace::restruct() {
         }
 
         for (auto& tspkt : tsPackets) {
+            if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE) {
+                return err;
+            }
             // 多重化順序による遅れを考慮し、各音声PIDの境界PESまで読み進める。
             // PMTにだけ存在する音声PIDやPTSのない音声は、入力EOFまで待つ。
             if (tailTrimReached && std::all_of(tailAudioPIDs.begin(), tailAudioPIDs.end(),
@@ -2554,6 +2623,9 @@ RGY_ERR TSReplace::restruct() {
             }
             if (service) {
                 service = m_demuxer->service(); // parseで対象サービスが切り替わると、以前のものは解放される
+            }
+            if (ret.type == RGYTSPacketType::PMT) {
+                updatePcrPID(); // PCRのPIDは途中で変わることがある
             }
 
             // Cutting中に出力開始点を超えたかどうかを判定する
@@ -2617,7 +2689,7 @@ RGY_ERR TSReplace::restruct() {
 
             if (outputState == TSROutputState::Cutting) {
                 if (curTimestamp == TIMESTAMP_INVALID_VALUE  // まだ開始点が決められないので、解析のみ行い出力はしない
-                    || curTimestamp < m_startTimestampSrc) { // まだ開始点に達していないので、解析のみ行い出力はしない
+                    || diffTimestampTsAMinusB(curTimestamp, m_startTimestampSrc) < 0) { // まだ開始点に達していないので、解析のみ行い出力はしない
                     if (ret.type == RGYTSPacketType::PAT) {
                         pat = m_demuxer->pat();
                         patPacket = std::move(tspkt);
@@ -2697,11 +2769,7 @@ RGY_ERR TSReplace::restruct() {
                                 return err;
                             }
                         }
-                        if (m_pcrPIDReplace) {
-                            if (!isCutTimestamp(ret.pcr)) {
-                                writeReplacedPCR(mapToOutput(ret.pcr));
-                            }
-                        } else if (!isCutTimestamp(pcr)) {
+                        if (!isCutTimestamp(pcr)) {
                             if (cutMode()) {
                                 auto *packet = tspkt->packet.data();
                                 const auto pcrBase = tsPacketReadPCRBase(packet);
@@ -2735,7 +2803,7 @@ RGY_ERR TSReplace::restruct() {
                                 //AddMessage(RGY_LOG_INFO, _T("First Video PTS:     %11lld\n"), m_vidFirstFramePTS);
                             }
                             if (m_vidFirstTimestampOut == TIMESTAMP_INVALID_VALUE) {
-                                if (getStartPointPTS() <= ret.pts) { // どちらもsource時間軸
+                                if (ret.pts != TIMESTAMP_INVALID_VALUE && diffTimestampTsAMinusB(ret.pts, getStartPointPTS()) >= 0) { // どちらもsource時間軸
                                     m_vidDTSOutMax = m_vidFirstTimestampOut = mapToOutput(getStartPointPTS());
                                 }
                             }

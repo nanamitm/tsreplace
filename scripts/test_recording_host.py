@@ -149,6 +149,26 @@ def unusual_tables(data):
     return b"".join(empty), b"".join(moved), b"".join(malformed)
 
 
+def pcr_with_audio(data):
+    """The PCR moves from the video PID 0x100 to the audio PID 0x101 in the middle of the recording."""
+    output, counter, middle = bytearray(), None, len(data) // 188 // 2
+    for index in range(len(data) // 188):
+        packet = data[index * 188:index * 188 + 188]
+        pid = (packet[1] & 31) << 8 | packet[2]
+        if pid == 0x101: counter = packet[3] & 15
+        if index >= middle and pid == 0x1000:
+            length = (packet[6] & 15) << 8 | packet[7]
+            section = bytearray(packet[5:5 + 3 + length - 4])
+            section[5] = section[5] & 0xc1 | (section[5] >> 1 & 31) + 1 << 1
+            section[8:10] = bytes([0xe1, 0x01])
+            packet = (packet[:5] + section + crc32_mpeg(section)).ljust(188, b"\xff")
+        elif index >= middle and pid == 0x100 and packet[3] & 0x20 and packet[4] and packet[5] & 0x10:
+            output += bytes([0x47, 0x01, 0x01, 0x20 | counter, 183, 0x10]) + packet[6:12] + b"\xff" * 176
+            packet = packet[:5] + bytes([packet[5] & ~0x10]) + b"\xff" * 6 + packet[12:]
+        output += packet
+    return bytes(output)
+
+
 def damaged_inputs(ffmpeg, host, runtime, sources):
     """Broken input must not end the recording: later audio and video are still saved."""
     configure(runtime)
@@ -170,6 +190,7 @@ def damaged_inputs(ffmpeg, host, runtime, sources):
              ("empty-pat", empty, 0, 240),
              ("pmt-pid-change", moved, 0, 240),
              ("malformed-pmt", malformed, 0, 240),
+             ("pcr-pid-change", pcr_with_audio(original), 0, 240),
              ("heavily-corrupt", damage(original, 0.05), None, 120),
              ("timestamps-restart", original + original, 1, 235),
              ("resolution-change", original + resized.read_bytes(), 0, 475))

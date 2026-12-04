@@ -142,6 +142,7 @@ public:
     AVRational getVidTimebase() const;
     int64_t getFirstKeyPts() const;
     RGY_ERR fillPackets();
+    RGY_ERR fixPacketTimestamps(AVPacket *pkt);
     std::tuple<RGY_ERR, int64_t, int64_t> getFrontPktPtsDts();
     std::tuple<RGY_ERR, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> getFrontPktAndPop();
 
@@ -192,6 +193,7 @@ protected:
     std::vector<uint8_t> m_hevcMp42AnnexbBuffer;       //HEVCのmp4->AnnexB簡易変換用バッファ;
     std::deque<std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> m_packets;
     int64_t m_firstPTSFrame;              //最初のフレームのpts
+    int64_t m_lastDTS; // 直前の映像パケットのDTS
     int64_t m_firstPTSVideoAudioStreams;  //全ストリームの最初のpts
     RGYQueueBuffer *m_inputQueue;
 };
@@ -267,6 +269,7 @@ protected:
     RGY_ERR writePacket(RGYTSPacket *pkt);
     RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool truncateTail);
     RGY_ERR flushHeldADTSPES(bool truncateTail = false);
+    void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
     RGY_ERR writeReplacedPAT(const RGYTS_PAT *pat);
     RGY_ERR writeReplacedPMT(const RGYTSDemuxResult& result);
@@ -275,7 +278,7 @@ protected:
     int64_t getOrigPtsOffset();
     bool acceptVideoDTS(const int64_t dts);
     void pushPESPTS(std::vector<uint8_t>& buf, const int64_t pts, const uint8_t top4bit);
-    bool isFirstNalAud(const bool isHEVC, const uint8_t *ptr, const size_t size);
+    int getFirstAudLength(const bool isHEVC, const uint8_t *ptr, const int size);
     uint8_t getvideoDecCtrlEncodeFormat(const int height);
     uint8_t getAudValue(const AVPacket *pkt) const;
     std::tuple<RGY_ERR, bool, bool> checkPacket(const AVPacket *pkt);
