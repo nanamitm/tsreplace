@@ -384,6 +384,7 @@ public:
         m_offset(0),
         m_heEventPushed(nullptr),
         m_EOF(false),
+        m_discard(false),
         m_mutex() {
         m_heEventPoped = CreateEvent(NULL, TRUE, TRUE, NULL);
         m_heEventPushed = CreateEvent(NULL, TRUE, TRUE, NULL);
@@ -420,6 +421,9 @@ public:
         //最初に決めた容量分までキューにデータがたまっていたら、キューに空きができるまで待機する
         int64_t wait = 0;
         while (m_size >= m_maxCapacity) {
+            if (m_discard) {
+                return false;
+            }
             ResetEvent(m_heEventPoped);
             const int wait_time = 16;
             WaitForSingleObject(m_heEventPoped, wait_time);
@@ -429,6 +433,9 @@ public:
             }
         }
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_discard) {
+            return false;
+        }
         if (m_size + addSize > m_capacity) {
             m_capacity = (std::max)(m_capacity * 2, m_size + addSize);
             auto tmp = (uint8_t *)malloc((size_t)m_capacity);
@@ -460,6 +467,16 @@ public:
     void setEOF() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_EOF = true;
+        SetEvent(m_heEventPushed);
+    }
+    // 途中で終了するため、残りのデータを破棄し、以降の追加も受け付けない。取り出し側には終端として通知する。
+    void discard() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_discard = true;
+        m_EOF = true;
+        m_size = 0;
+        m_offset = 0;
+        SetEvent(m_heEventPoped);
         SetEvent(m_heEventPushed);
     }
     void setMaxCapacity(int64_t maxCapacity) {
@@ -497,6 +514,7 @@ protected:
     HANDLE m_heEventPoped; //キューからデータを取り出したときセットする
     HANDLE m_heEventPushed; //キューにデータが追加されたときセットする
     bool m_EOF;
+    std::atomic<bool> m_discard; //途中で終了するため、データを受け付けない
     std::mutex m_mutex;
 };
 

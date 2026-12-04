@@ -1094,8 +1094,14 @@ RGY_ERR TSReplace::close() {
     auto sts = RGY_ERR_NONE;
     m_inputAbort = true;
     //エンコーダの終了
-    if (m_encoder) {
+    if (m_threadSendEncoder) {
+        // 標準入力は送信スレッドが閉じる。送信スレッドがエンコーダーの出力待ちで止まらないよう、出力も読み捨てる。
         AddMessage(RGY_LOG_DEBUG, _T("Close Encoder stdin.\n"));
+        m_queueInputEncoder->discard();
+        if (m_encQueueOut) {
+            m_encQueueOut->discard();
+        }
+    } else if (m_encoder) {
         m_encoder->stdInFpClose();
     }
     if (m_encThreadOut.joinable()) {
@@ -1116,8 +1122,6 @@ RGY_ERR TSReplace::close() {
         }
         m_threadSendEncoder.reset();
     }
-    AddMessage(RGY_LOG_DEBUG, _T("Close encoder input queue.\n"));
-    m_queueInputEncoder.reset();
     m_videoReplace.reset();
     if (m_threadInputTS) {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread to read input.\n"));
@@ -1126,6 +1130,9 @@ RGY_ERR TSReplace::close() {
         }
         m_threadInputTS.reset();
     }
+    // 入力スレッドが使用しているため、入力スレッドの終了後に破棄する
+    AddMessage(RGY_LOG_DEBUG, _T("Close encoder input queue.\n"));
+    m_queueInputEncoder.reset();
     AddMessage(RGY_LOG_DEBUG, _T("Close ts input queue.\n"));
     m_queueInputReplace.reset();
 
@@ -2379,6 +2386,8 @@ RGY_ERR TSReplace::initEncoder() {
 #endif
     }
 
+    m_encQueueOut = std::make_unique<RGYQueueBuffer>();
+
     // エンコーダーに転送するスレッドを起動
     m_threadSendEncoder = std::make_unique<std::thread>([&]() {
         RGY_ERR sts = RGY_ERR_NONE;
@@ -2404,8 +2413,6 @@ RGY_ERR TSReplace::initEncoder() {
         }
         return sts;
     });
-
-    m_encQueueOut = std::make_unique<RGYQueueBuffer>();
 
     m_encThreadOut = std::thread([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to receive encoded data from encoder.\n"));
