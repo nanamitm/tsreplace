@@ -15,6 +15,10 @@ extern "C" {
 #include <libavfilter/buffersink.h>
 #include <libavutil/opt.h>
 }
+// Linux distributions provide various FFmpeg versions. The Windows build brings its own.
+#ifndef AV_PROFILE_H264_MAIN
+#define AV_PROFILE_H264_MAIN FF_PROFILE_H264_MAIN
+#endif
 
 namespace {
 void verify(int result, const char* operation) {
@@ -72,7 +76,12 @@ struct Pipeline {
             return count > 0 ? count : count == 0 ? AVERROR_EOF : AVERROR_EXIT;
         } catch (...) { return AVERROR_EXTERNAL; }
     }
-    static int writePacket(void* p, const uint8_t* data, int size) noexcept {
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+    using WriteData = const uint8_t*;
+#else
+    using WriteData = uint8_t*;
+#endif
+    static int writePacket(void* p, WriteData data, int size) noexcept {
         try {
             auto& self = *static_cast<Pipeline*>(p);
             return self.aborted() ? AVERROR_EXIT : self.write(data, size);
@@ -156,6 +165,7 @@ struct Pipeline {
             ":pix_fmt=" + std::to_string(frame->format) + ":time_base=" + std::to_string(video->time_base.num) + "/" + std::to_string(video->time_base.den) +
             ":pixel_aspect=" + std::to_string(inputAspect.num) + "/" + std::to_string(inputAspect.den);
         verify(avfilter_graph_create_filter(&source, avfilter_get_by_name("buffer"), "input", params.c_str(), nullptr, graph), "create filter source");
+#if LIBAVFILTER_VERSION_MAJOR >= 10 // Earlier versions only take the colors from each frame.
         auto* sourceParams = av_buffersrc_parameters_alloc();
         if (!sourceParams) throw std::bad_alloc();
         sourceParams->color_space = frame->colorspace;
@@ -163,6 +173,7 @@ struct Pipeline {
         int parameterResult = av_buffersrc_parameters_set(source, sourceParams);
         av_free(sourceParams);
         verify(parameterResult, "set filter color properties");
+#endif
         verify(avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "output", nullptr, nullptr, graph), "create filter sink");
         // Deinterlace before scaling so that fields are never mixed.
         const auto chain = "yadif=mode=send_frame:parity=auto:deint=interlaced," + fitFilter() + ",format=pix_fmts=yuv420p";
@@ -202,7 +213,7 @@ struct Pipeline {
             const auto operation = std::string("open ") + backendName(settings.backend) + " (details in .core.log)";
             verify(openEncoder(settings.backend, fps), operation.c_str());
         }
-        if (!encoder) verify(openEncoder(BuiltinBackend::Cpu, fps), "open OpenH264");
+        if (!encoder) verify(openEncoder(BuiltinBackend::Cpu, fps), "open CPU encoder");
         log(std::string("Encoder: ") + encoder->codec->name + ", " + std::to_string(width) + "x" + std::to_string(height) +
             ", " + std::to_string(settings.bitrateKbps) + " kbit/s");
         prepareFilters();
@@ -275,6 +286,8 @@ struct Pipeline {
     int openContext(BuiltinBackend backend, AVRational fps) {
         const auto* codec = avcodec_find_encoder_by_name(backend == BuiltinBackend::Nvenc ? "h264_nvenc" :
             backend == BuiltinBackend::Amf ? "h264_amf" : "libopenh264");
+        // Debian and Ubuntu build FFmpeg with x264 instead.
+        const bool x264 = !codec && backend == BuiltinBackend::Cpu && (codec = avcodec_find_encoder_by_name("libx264"));
         if (!codec) return AVERROR_ENCODER_NOT_FOUND;
         encoder = avcodec_alloc_context3(codec);
         if (!encoder) throw std::bad_alloc();
@@ -311,6 +324,14 @@ struct Pipeline {
             verify(av_opt_set_int(encoder->priv_data, "filler_data", 0, 0), "disable AMF filler data");
             // FFmpeg ignores AVCodecContext::max_b_frames for AMF.
             verify(av_opt_set_int(encoder->priv_data, "bf", 0, 0), "disable AMF B-frames");
+        } else if (x264) {
+            encoder->thread_count = threadCount();
+            encoder->rc_max_rate = encoder->bit_rate * 2;
+            encoder->rc_buffer_size = static_cast<int>(std::min<int64_t>(encoder->bit_rate * 2, INT_MAX));
+            verify(av_opt_set(encoder->priv_data, "preset", "veryfast", 0), "set x264 preset");
+            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set x264 profile");
+            // Key frames at fixed distances, as the other encoders make them.
+            verify(av_opt_set_int(encoder->priv_data, "sc_threshold", 0, 0), "disable x264 scene detection");
         } else {
             encoder->profile = AV_PROFILE_H264_MAIN;
             encoder->thread_count = threadCount();

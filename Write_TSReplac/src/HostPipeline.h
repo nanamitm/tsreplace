@@ -2,8 +2,6 @@
 #include "Common.h"
 #include "rgy_bitstream.h"
 #include "tsreplace.h"
-#include <io.h>
-#include <fcntl.h>
 extern int ParseOneOption(const TCHAR*, const TCHAR**, int&, const int, TSRReplaceParams&);
 namespace tsr {
 class Writer {
@@ -11,7 +9,7 @@ public:
     // Public calls are serialized per control. Workers never acquire this mutex.
     std::mutex apiMutex;
     ~Writer() { stop(); }
-    bool start(const wchar_t* name, bool overwrite) {
+    bool start(const NativeChar* name, bool overwrite) {
         if (!name || !*name) return false;
         stop();
         config = std::make_unique<Config>();
@@ -23,20 +21,20 @@ public:
         encoderAbort = false;
         launched = false;
         encoding = config->useBuiltin;
-        abortEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!abortEvent) return false;
+        abortEvent = std::make_unique<Event>();
         savePath.clear();
         fs::path requested(name);
         if (!requested.parent_path().empty()) fs::create_directories(requested.parent_path());
         for (int i = 0; i < 1000; ++i) {
             fs::path path = requested;
-            if (i) path = requested.parent_path() / (requested.stem().native() + L"-(" + std::to_wstring(i) + L")" + requested.extension().native());
-            output.reset(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, overwrite ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (i) path = requested.parent_path() / (requested.stem().native() + TSR_T("-(") + fs::path(std::to_string(i)).native() + TSR_T(")") + requested.extension().native());
+            bool taken = false;
+            output.reset(createRecording(path, overwrite, taken).release());
             if (output) { savePath = path.native(); break; }
-            if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+            if (!taken) return false;
         }
         if (!output) return false;
-        log.reset(CreateFileW((savePath + L".tsreplace.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        log.reset(createFile(sidecar(savePath, TSR_T(".tsreplace.log"))).release());
         if (!log) { output.reset(); return false; }
         note("Starting embedded tsreplace core; input accounting uses original TS bytes.\r\n");
         params = TSRReplaceParams();
@@ -61,7 +59,7 @@ public:
         if (!consumed) return false;
         *consumed = 0;
         if (!active || !data || !size || failed) return false;
-        if (launched && WaitForSingleObject(coreDone.value, 0) != WAIT_TIMEOUT) {
+        if (launched && coreDone->wait(0)) {
             fail("Embedded tsreplace core exited before input EOF", 0);
             return false;
         }
@@ -95,7 +93,7 @@ public:
     bool stop() {
         if (!active) return !failed;
         if (probe && !failed) begin(true, "no PMT found before the recording ended");
-        const ULONGLONG stopStarted = GetTickCount64();
+        const ULONGLONG stopStarted = tickMs();
         size_t pendingInput = 0, pendingEncoder = 0;
         {
             std::lock_guard<std::mutex> lock(queueMutex);
@@ -104,31 +102,31 @@ public:
             pendingEncoder = encoderQueued;
         }
         queueChanged.notify_all();
-        const ULONGLONG deadline = GetTickCount64() + config->timeout;
+        const ULONGLONG deadline = tickMs() + config->timeout;
         note("StopTiming begin: pending_input_bytes=" + std::to_string(pendingInput) +
             " pending_encoder_bytes=" + std::to_string(pendingEncoder) +
             " accepted_bytes=" + std::to_string(accepted.load()) +
             " sent_bytes=" + std::to_string(sent.load()) +
             " output_bytes=" + std::to_string(produced.load()) + "\r\n");
-        ULONGLONG phaseStarted = GetTickCount64();
+        ULONGLONG phaseStarted = tickMs();
         const ULONGLONG prepareMs = phaseStarted - stopStarted;
         auto finishPhase = [&phaseStarted]() {
-            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = tickMs();
             const ULONGLONG elapsed = now - phaseStarted;
             phaseStarted = now;
             return elapsed;
         };
         if (failed) abortWorkers();
         // The sender closes stdin only after all accepted input has been delivered.
-        if (!waitThread(sender, deadline)) { fail("Timeout draining input", 0); abortWorkers(); }
+        if (!sender.wait(timeLeft(deadline))) { fail("Timeout draining input", 0); abortWorkers(); }
         if (sender.joinable()) sender.join();
         input.reset(); // Also needed if sender creation failed.
         const ULONGLONG inputMs = finishPhase();
-        if (!waitThread(encoderThread, deadline)) { fail("Timeout draining built-in encoder", 0); abortWorkers(); }
+        if (!encoderThread.wait(timeLeft(deadline))) { fail("Timeout draining built-in encoder", 0); abortWorkers(); }
         if (encoderThread.joinable()) encoderThread.join();
         const ULONGLONG encoderMs = finishPhase();
         if (coreThread.joinable()) { // Not running if starting it failed.
-            if (WaitForSingleObject(coreDone.value, timeLeft(deadline)) != WAIT_OBJECT_0) {
+            if (!coreDone->wait(timeLeft(deadline))) {
                 fail("Timeout waiting for tsreplace", 0);
                 abortWorkers();
             }
@@ -137,7 +135,7 @@ public:
             coreThread.join();
         }
         const ULONGLONG processMs = finishPhase();
-        const bool outputDone = waitThread(receiver, deadline);
+        const bool outputDone = receiver.wait(timeLeft(deadline));
         const ULONGLONG outputMs = finishPhase();
         const bool logDone = true;
         const ULONGLONG logMs = finishPhase();
@@ -150,15 +148,15 @@ public:
         if (sent != accepted) fail("Accepted input was not completely sent", 0);
         if (produced == 0 || produced % 188 != 0) fail("Output is empty or not a whole number of TS packets", 0);
         const ULONGLONG validateMs = finishPhase();
-        if (!FlushFileBuffers(output.value)) fail("Flush output failed", GetLastError());
+        if (!flushFile(output)) fail("Flush output failed", lastError());
         const ULONGLONG flushMs = finishPhase();
         note("Summary: accepted=" + std::to_string(accepted.load()) + " sent=" + std::to_string(sent.load()) + " output=" + std::to_string(produced.load()) + " status=" + status());
         if (failed || incomplete) {
-            Handle marker(CreateFileW((savePath + L".failed.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-            const std::string message = "Incomplete recording. See the .tsreplace.log file. Accepted asynchronous input cannot be replayed.\r\n";
+            Handle marker = createFile(sidecar(savePath, TSR_T(".failed.txt")));
+            const auto message = logText("Incomplete recording. See the .tsreplace.log file. Accepted asynchronous input cannot be replayed.\r\n");
             if (marker) writeAll(marker.value, reinterpret_cast<const BYTE*>(message.data()), message.size());
         } else {
-            DeleteFileW((savePath + L".failed.txt").c_str());
+            removeFile(sidecar(savePath, TSR_T(".failed.txt")));
         }
         const ULONGLONG finalizeMs = finishPhase();
         active = false;
@@ -176,7 +174,7 @@ public:
             " file_flush_ms=" + std::to_string(flushMs) +
             " finalize_ms=" + std::to_string(finalizeMs) +
             " cleanup_ms=" + std::to_string(cleanupMs) +
-            " total_ms=" + std::to_string(GetTickCount64() - stopStarted) +
+            " total_ms=" + std::to_string(tickMs() - stopStarted) +
             " status=" + status());
         log.reset();
         return !failed && !incomplete;
@@ -190,7 +188,7 @@ public:
     bool healthy() const { return !failed; }
     bool writesStateFile() const { return config->writeStateFile; }
     DWORD stopTimeout() const { return config->timeout; }
-    const std::wstring& path() const { return savePath; }
+    const NativeString& path() const { return savePath; }
 private:
     // Finds the video codec of the recorded service with the same parser as the core.
     class Probe {
@@ -226,9 +224,11 @@ private:
     std::unique_ptr<Probe> probe; // Set until the codec is known; the workers are not running yet.
     bool launched = false;
     bool encoding = false; // Input is also queued for the built-in encoder. Changed under queueMutex.
-    Handle coreDone, input, stream, output, log, replacement, abortEvent;
-    std::thread sender, receiver, encoderThread, coreThread;
-    std::atomic<DWORD> coreExit{STILL_ACTIVE};
+    Handle input, stream, output, log;
+    ReplacementPipe replacement;
+    std::unique_ptr<Event> coreDone, abortEvent;
+    Worker sender, receiver, encoderThread, coreThread;
+    std::atomic<DWORD> coreExit{1};
     std::mutex queueMutex, logMutex;
     std::condition_variable queueChanged;
     using Block = std::shared_ptr<std::vector<BYTE>>;
@@ -241,11 +241,11 @@ private:
     std::atomic<bool> incomplete{false}; // Saved normally, but reported as a failed recording.
     std::atomic<bool> encoderAbort{false};
     std::atomic<unsigned long long> accepted{0}, sent{0}, produced{0};
-    std::wstring savePath;
-    std::wstring replacementName;
+    NativeString savePath;
     void note(const std::string& message) {
         std::lock_guard<std::mutex> lock(logMutex);
-        if (log && !writeAll(log.value, reinterpret_cast<const BYTE*>(message.data()), message.size())) failed = true;
+        const auto text = logText(message);
+        if (log && !writeAll(log.value, reinterpret_cast<const BYTE*>(text.data()), text.size())) failed = true;
     }
     void fail(const char* message, DWORD error) {
         failed = true;
@@ -257,46 +257,37 @@ private:
     }
     const char* status() const { return failed ? "FAILED\r\n" : incomplete ? "INCOMPLETE\r\n" : "OK\r\n"; }
     static DWORD timeLeft(ULONGLONG deadline) {
-        auto now = GetTickCount64();
+        auto now = tickMs();
         return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
-    }
-    static bool waitThread(std::thread& thread, ULONGLONG deadline) {
-        return !thread.joinable() || WaitForSingleObject(thread.native_handle(), timeLeft(deadline)) == WAIT_OBJECT_0;
     }
     void abortWorkers() {
         encoderAbort = true;
-        if (abortEvent) SetEvent(abortEvent.value);
-        if (coreThread.joinable()) CancelSynchronousIo(coreThread.native_handle());
-        if (sender.joinable()) CancelSynchronousIo(sender.native_handle());
-        if (receiver.joinable()) CancelSynchronousIo(receiver.native_handle());
-        if (encoderThread.joinable()) CancelSynchronousIo(encoderThread.native_handle());
+        if (abortEvent) abortEvent->set();
+        for (auto* worker : {&coreThread, &sender, &receiver, &encoderThread}) worker->cancelIo();
         queueChanged.notify_all();
     }
     void finishResources(bool closeLog = true) {
-        coreDone.reset(); input.reset(); stream.reset(); output.reset();
+        input.reset(); stream.reset(); output.reset();
         if (closeLog) log.reset();
-        replacement.reset(); abortEvent.reset(); probe.reset();
+        replacement.close(); coreDone.reset(); abortEvent.reset(); probe.reset();
         std::lock_guard<std::mutex> lock(queueMutex);
         queue.clear(); queued = 0;
         encoderQueue.clear(); encoderBlock.reset(); encoderQueued = encoderOffset = 0;
     }
     bool parseOptions() {
-        params.input = L"-"; params.output = L"-";
+        params.input = TSR_T("-"); params.output = TSR_T("-");
         params.removeTypeD = !config->dataBroadcast;
-        int argc = 0;
-        auto text = L"core " + config->options;
-        auto argv = CommandLineToArgvW(text.c_str(), &argc);
-        if (!argv) return false;
-        std::vector<const wchar_t*> args(argv, argv + argc);
-        args.push_back(L"");
-        bool valid = true;
+        const auto options = splitArguments(config->options);
+        std::vector<const NativeChar*> args{TSR_T("core")};
+        for (const auto& option : options) args.push_back(option.c_str());
+        const int argc = static_cast<int>(args.size());
+        args.push_back(TSR_T(""));
         for (int i = 1; i < argc; ++i) {
-            std::wstring option(args[i]);
-            if (option == L"-s") option = L"--service";
-            if (option.rfind(L"--", 0) != 0 || ParseOneOption(option.c_str() + 2, args.data(), i, argc, params)) { valid = false; break; }
+            NativeString option(args[i]);
+            if (option == TSR_T("-s")) option = TSR_T("--service");
+            if (option.rfind(TSR_T("--"), 0) != 0 || ParseOneOption(option.c_str() + 2, args.data(), i, argc, params)) return false;
         }
-        LocalFree(argv);
-        return valid;
+        return true;
     }
     // Starts the workers once it is known whether the video is stored as it is.
     bool begin(bool passthrough, const std::string& reason = "") noexcept {
@@ -320,17 +311,13 @@ private:
                 note(std::string("Encoder: built-in, ") + (config->builtin.backend == BuiltinBackend::Auto ? "NVENC or AMF if available, otherwise CPU" :
                     config->builtin.backend == BuiltinBackend::Nvenc ? "NVENC" :
                     config->builtin.backend == BuiltinBackend::Amf ? "AMF" : "CPU") + "\r\n");
-                static std::atomic<unsigned long> pipeId{0};
-                replacementName = L"\\\\.\\pipe\\Write_TSReplac_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++pipeId);
-                replacement.reset(CreateNamedPipeW(replacementName.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                    PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 262144, 0, 0, nullptr));
-                if (!replacement) { fail("Create replacement pipe failed", GetLastError()); return false; }
+                if (!replacement.create()) { fail("Create replacement pipe failed", lastError()); return false; }
             }
-            if (!launch(passthrough)) { fail("Failed to start embedded tsreplace core/pipes", GetLastError()); return false; }
+            if (!launch(passthrough)) { fail("Failed to start embedded tsreplace core/pipes", lastError()); return false; }
             launched = true;
-            sender = std::thread([this] { guarded([this] { sendLoop(); }); });
-            receiver = std::thread([this] { guarded([this] { receiveLoop(); }); });
-            if (encoding) encoderThread = std::thread([this] { encodeLoop(); });
+            sender.start([this] { guarded([this] { sendLoop(); }); });
+            receiver.start([this] { guarded([this] { receiveLoop(); }); });
+            if (encoding) encoderThread.start([this] { encodeLoop(); });
             return true;
         } catch (...) {
             guarded([this] { fail("Failed to start recording workers", 0); });
@@ -338,51 +325,38 @@ private:
         }
     }
     bool launch(bool passthrough) {
-        HANDLE rd = nullptr, wr = nullptr;
-        if (!CreatePipe(&rd, &wr, nullptr, 65536)) return false;
-        Handle coreIn(rd); input.reset(wr);
-        if (!CreatePipe(&rd, &wr, nullptr, 65536)) return false;
-        stream.reset(rd); Handle coreOut(wr);
-        coreDone.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!coreDone) return false;
+        Handle coreIn, coreOut;
+        if (!createPipe(coreIn, input) || !createPipe(stream, coreOut)) return false;
+        coreDone = std::make_unique<Event>();
         if (passthrough) {
             // No replacement video and no encoder.
         } else if (config->useBuiltin) {
-            params.replacefile = replacementName;
-            params.replacefileformat = L"mpegts";
+            params.replacefile = replacement.name();
+            params.replacefileformat = TSR_T("mpegts");
             params.drainReplaceEOF = true;
         } else {
             params.encoderPath = config->encoder.native();
-            auto line = L"encoder " + config->encoderOptions;
-            int argc = 0;
-            auto encArgs = CommandLineToArgvW(line.c_str(), &argc);
-            if (!encArgs) return false;
-            for (int i = 1; i < argc; ++i) params.encoderArgs.emplace_back(encArgs[i]);
-            LocalFree(encArgs);
+            for (const auto& argument : splitArguments(config->encoderOptions)) params.encoderArgs.emplace_back(argument);
         }
         // The core owns these FILE streams. No process-wide stdin/stdout mutation.
-        int inFd = _open_osfhandle(reinterpret_cast<intptr_t>(coreIn.release()), _O_RDONLY | _O_BINARY);
-        if (inFd < 0) return false;
-        params.inputStream = _fdopen(inFd, "rb");
-        if (!params.inputStream) { _close(inFd); return false; }
-        int outFd = _open_osfhandle(reinterpret_cast<intptr_t>(coreOut.release()), _O_WRONLY | _O_BINARY);
-        if (outFd < 0) { fclose(params.inputStream); return false; }
-        params.outputStream = _fdopen(outFd, "wb");
-        if (!params.outputStream) { _close(outFd); fclose(params.inputStream); return false; }
-        coreExit = STILL_ACTIVE;
+        params.inputStream = openStream(coreIn, false);
+        if (!params.inputStream) return false;
+        params.outputStream = openStream(coreOut, true);
+        if (!params.outputStream) { fclose(params.inputStream); return false; }
+        coreExit = 1;
         try {
-            coreThread = std::thread([this, params = params] {
+            coreThread.start([this, params = params] {
                 DWORD result = 1;
                 try {
                     TSReplace core;
-                    auto log = std::make_shared<RGYLog>((savePath + L".core.log").c_str(), RGY_LOG_INFO);
+                    auto log = std::make_shared<RGYLog>(sidecar(savePath, TSR_T(".core.log")).c_str(), RGY_LOG_INFO);
                     auto err = core.init(log, params);
                     if (err == RGY_ERR_NONE) err = core.restruct();
                     auto closeErr = core.close();
                     if ((err == RGY_ERR_NONE || err == RGY_ERR_MORE_DATA) && closeErr == RGY_ERR_NONE) result = 0;
                 } catch (...) {}
                 coreExit = result;
-                SetEvent(coreDone.value);
+                coreDone->set();
             });
         } catch (...) { fclose(params.inputStream); fclose(params.outputStream); throw; }
         return true;
@@ -396,7 +370,7 @@ private:
                 if (failed || queue.empty()) break;
                 block = std::move(queue.front()); queue.pop_front();
             }
-            if (!writeAll(input.value, block->data(), block->size())) { fail("Encoder input pipe failed", GetLastError()); break; }
+            if (!writePipe(input, block->data(), block->size(), *abortEvent)) { fail("Encoder input pipe failed", lastError()); break; }
             sent += block->size();
             { std::lock_guard<std::mutex> lock(queueMutex); queued -= block->size(); }
         }
@@ -404,13 +378,12 @@ private:
     }
     void receiveLoop() {
         BYTE buffer[188 * 1024];
-        DWORD count = 0;
-        while (ReadFile(stream.value, buffer, sizeof(buffer), &count, nullptr) && count) {
-            if (!writeAll(output.value, buffer, count)) { fail("Output write failed", GetLastError()); return; }
-            produced += count;
+        int count;
+        while ((count = readPipe(stream, buffer, sizeof(buffer), *abortEvent)) > 0) {
+            if (!writeAll(output.value, buffer, static_cast<size_t>(count))) { fail("Output write failed", lastError()); return; }
+            produced += static_cast<unsigned>(count);
         }
-        DWORD error = GetLastError();
-        if (error != ERROR_BROKEN_PIPE && error != ERROR_SUCCESS) fail("Output pipe read failed", error);
+        if (count < 0) fail("Output pipe read failed", lastError());
     }
     int readEncoder(BYTE* data, int size) {
         std::unique_lock<std::mutex> lock(queueMutex);
@@ -426,39 +399,12 @@ private:
         if (encoderOffset == encoderBlock->size()) encoderBlock.reset();
         return static_cast<int>(count);
     }
-    bool completePipeIO(OVERLAPPED& ol) {
-        HANDLE events[]{abortEvent.value, ol.hEvent, coreDone.value};
-        if (WaitForMultipleObjects(3, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) {
-            CancelIoEx(replacement.value, &ol);
-            WaitForSingleObject(ol.hEvent, INFINITE);
-            return false;
-        }
-        return true;
-    }
     int writeEncoder(const BYTE* data, int size) {
-        Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!event) return -1;
-        OVERLAPPED ol{}; ol.hEvent = event.value;
-        DWORD written = 0;
-        if (!WriteFile(replacement.value, data, static_cast<DWORD>(size), &written, &ol)) {
-            if (GetLastError() != ERROR_IO_PENDING || !completePipeIO(ol) ||
-                !GetOverlappedResult(replacement.value, &ol, &written, FALSE)) return -1;
-        }
-        return written == static_cast<DWORD>(size) ? size : -1;
+        return replacement.write(data, static_cast<size_t>(size), *abortEvent, *coreDone) ? size : -1;
     }
     void encodeLoop() noexcept {
         try {
-            Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-            if (!event) throw std::runtime_error("create encoder pipe event");
-            OVERLAPPED ol{}; ol.hEvent = event.value;
-            if (!ConnectNamedPipe(replacement.value, &ol)) {
-                DWORD error = GetLastError();
-                if (error != ERROR_PIPE_CONNECTED) {
-                    if (error != ERROR_IO_PENDING || !completePipeIO(ol)) throw std::runtime_error("connect replacement pipe cancelled");
-                    DWORD ignored = 0;
-                    if (!GetOverlappedResult(replacement.value, &ol, &ignored, FALSE)) throw std::runtime_error("connect replacement pipe failed");
-                }
-            }
+            replacement.connect(*abortEvent, *coreDone);
             const bool complete = runBuiltinEncoder(config->builtin,
                 [this](BYTE* data, int size) { return readEncoder(data, size); },
                 [this](const BYTE* data, int size) { return writeEncoder(data, size); },
@@ -468,10 +414,10 @@ private:
                 incomplete = true;
                 note("ERROR: A section of the video was dropped; the rest of the recording is kept\r\n");
             }
-            if (!FlushFileBuffers(replacement.value)) throw std::runtime_error("flush replacement pipe failed");
+            if (!replacement.flush()) throw std::runtime_error("flush replacement pipe failed");
         } catch (const std::exception& error) { fail(error.what(), 0); }
         catch (...) { fail("Built-in encoder failed", 0); }
-        replacement.reset(); // EOF for tsreplace's replacement reader.
+        replacement.endOfFile(); // EOF for tsreplace's replacement reader.
     }
 };
 

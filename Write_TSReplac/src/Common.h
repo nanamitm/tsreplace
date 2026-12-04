@@ -1,13 +1,11 @@
 #pragma once
 // Standalone implementation of the EDCB Write plugin ABI.
-#include <windows.h>
-#include <shellapi.h>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,105 +14,63 @@
 #include <thread>
 #include <vector>
 #include "BuiltinEncoder.h"
+#include "Platform.h"
 
 namespace tsr {
-namespace fs = std::filesystem;
-inline HMODULE moduleHandle;
-inline fs::path configOverride;
-constexpr wchar_t defaultEncoderOptions[] = L"-i - --input-format mpegts --tff --vpp-deinterlace normal -c h264 --icq 23 --gop-len 90 --output-format mpegts -o -";
+constexpr NativeChar defaultEncoderOptions[] = TSR_T("-i - --input-format mpegts --tff --vpp-deinterlace normal -c h264 --icq 23 --gop-len 90 --output-format mpegts -o -");
 // The encoder analyses up to 2 MiB before tsreplace can start draining its queue.
 constexpr unsigned minQueueMiB = 16, maxQueueMiB = 1024;
-struct Handle {
-    HANDLE value = nullptr;
-    Handle() = default;
-    explicit Handle(HANDLE h) : value(h == INVALID_HANDLE_VALUE ? nullptr : h) {}
-    ~Handle() { reset(); }
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-    void reset(HANDLE h = nullptr) { if (value) CloseHandle(value); value = h == INVALID_HANDLE_VALUE ? nullptr : h; }
-    HANDLE release() { HANDLE h = value; value = nullptr; return h; }
-    explicit operator bool() const { return value != nullptr; }
-};
-inline fs::path modulePath() {
-    std::vector<wchar_t> path(32768);
-    DWORD n = GetModuleFileNameW(moduleHandle, path.data(), static_cast<DWORD>(path.size()));
-    if (!n || n == path.size()) throw std::runtime_error("module path");
-    return fs::path(std::wstring(path.data(), n));
-}
-inline fs::path iniPath() { if (!configOverride.empty()) return configOverride; auto path = modulePath(); return path.replace_extension(L".ini"); }
 inline bool stateFilesEnabled() {
-    return GetPrivateProfileIntW(L"SET", L"WriteStateFile", 0, iniPath().c_str()) != 0;
+    return readNumber(TSR_T("WriteStateFile"), 0) != 0;
 }
 inline bool passthroughEnabled() {
-    return GetPrivateProfileIntW(L"SET", L"PassthroughNonMpeg2", 1, iniPath().c_str()) != 0;
+    return readNumber(TSR_T("PassthroughNonMpeg2"), 1) != 0;
 }
 inline bool dataBroadcastEnabled() {
-    return GetPrivateProfileIntW(L"SET", L"SaveDataBroadcast", 1, iniPath().c_str()) != 0;
-}
-inline std::wstring readSetting(const wchar_t* key, const wchar_t* fallback) {
-    std::vector<wchar_t> value(32768);
-    DWORD n = GetPrivateProfileStringW(L"SET", key, fallback, value.data(), static_cast<DWORD>(value.size()), iniPath().c_str());
-    if (n >= value.size() - 1) throw std::runtime_error("INI value too long");
-    return std::wstring(value.data(), n);
+    return readNumber(TSR_T("SaveDataBroadcast"), 1) != 0;
 }
 // The sample INI contains an empty EncoderOptions key; treat it like a missing one.
-inline std::wstring readEncoderOptions() {
-    auto value = readSetting(L"EncoderOptions", L"");
-    return value.empty() ? std::wstring(defaultEncoderOptions) : value;
+inline NativeString readEncoderOptions() {
+    auto value = readSetting(TSR_T("EncoderOptions"), TSR_T(""));
+    return value.empty() ? NativeString(defaultEncoderOptions) : value;
 }
 // Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means auto.
-constexpr const wchar_t* backendNames[] = {L"auto", L"nvenc", L"amf", L"cpu"};
+constexpr const NativeChar* backendNames[] = {TSR_T("auto"), TSR_T("nvenc"), TSR_T("amf"), TSR_T("cpu")};
 inline BuiltinBackend readBackend() {
-    const auto value = readSetting(L"BuiltinEncoder", L"");
+    const auto value = readSetting(TSR_T("BuiltinEncoder"), TSR_T(""));
     for (int i = 0; i <= static_cast<int>(BuiltinBackend::Cpu); ++i)
-        if (_wcsicmp(value.c_str(), backendNames[i]) == 0) return static_cast<BuiltinBackend>(i);
+        if (sameText(value, backendNames[i])) return static_cast<BuiltinBackend>(i);
     return BuiltinBackend::Auto;
 }
-inline fs::path resolve(const std::wstring& value) {
+inline fs::path resolve(const NativeString& value) {
     fs::path path(value);
-    return path.is_absolute() ? path : iniPath().parent_path() / path;
+    return path.is_absolute() ? path : baseDirectory() / path;
 }
-inline std::wstring quote(const fs::path& path) {
-    // Executable paths cannot contain quotes. They name a file, not a shell command.
-    if (path.native().find(L'"') != std::wstring::npos) throw std::runtime_error("quoted path");
-    return L"\"" + path.native() + L"\"";
-}
-inline bool writeAll(HANDLE handle, const BYTE* data, size_t size) {
-    while (size) {
-        DWORD written = 0;
-        if (!WriteFile(handle, data, static_cast<DWORD>(std::min<size_t>(size, 1024 * 1024)), &written, nullptr) || !written) return false;
-        data += written;
-        size -= written;
-    }
-    return true;
-}
-inline void parseTsOptions(const std::wstring& options, bool useBuiltin, BuiltinEncoderSettings& builtin) {
+inline void parseTsOptions(const NativeString& options, bool useBuiltin, BuiltinEncoderSettings& builtin) {
     // Prevent overriding the pipe endpoints or the internally supplied encoder.
-    int argc = 0;
-    auto args = CommandLineToArgvW((L"config " + options).c_str(), &argc);
-    if (!args) throw std::runtime_error("options");
+    const auto args = splitArguments(options);
     bool invalid = false;
-    for (int i = 1; i < argc; ++i) {
-        std::wstring arg(args[i]);
-        auto eq = arg.find(L'=');
-        if (eq != std::wstring::npos) arg.resize(eq);
-        if (arg == L"-i" || arg == L"--input" || arg == L"-o" || arg == L"--output" ||
-            arg == L"-e" || arg == L"--encoder" || arg == L"-r" || arg == L"--replace") invalid = true;
-        if (useBuiltin && (arg == L"--cut-list" || arg == L"--replace-delay" || arg == L"--end-at-replace-eof")) invalid = true;
-        if ((arg == L"--service" || arg == L"-s") && i + 1 < argc) {
-            std::wstring value(args[i + 1]);
-            wchar_t* end = nullptr;
-            long number = wcstol(value.c_str(), &end, value.rfind(L"0x", 0) == 0 ? 16 : 10);
-            if (end != value.c_str() && number > 0 && number <= 65535)
-                builtin.service = *end ? -static_cast<int>(number) : static_cast<int>(number);
+    for (size_t i = 0; i < args.size(); ++i) {
+        auto arg = args[i];
+        const auto eq = arg.find(TSR_T('='));
+        if (eq != NativeString::npos) arg.resize(eq);
+        if (arg == TSR_T("-i") || arg == TSR_T("--input") || arg == TSR_T("-o") || arg == TSR_T("--output") ||
+            arg == TSR_T("-e") || arg == TSR_T("--encoder") || arg == TSR_T("-r") || arg == TSR_T("--replace")) invalid = true;
+        if (useBuiltin && (arg == TSR_T("--cut-list") || arg == TSR_T("--replace-delay") || arg == TSR_T("--end-at-replace-eof"))) invalid = true;
+        if ((arg == TSR_T("--service") || arg == TSR_T("-s")) && i + 1 < args.size()) {
+            const auto& value = args[i + 1];
+            size_t used = 0;
+            long number = 0;
+            try { number = std::stol(value, &used, value.rfind(TSR_T("0x"), 0) == 0 ? 16 : 10); } catch (const std::exception&) {}
+            if (number > 0 && number <= 65535)
+                builtin.service = used < value.size() ? -static_cast<int>(number) : static_cast<int>(number);
         }
     }
-    LocalFree(args);
     if (invalid) throw std::runtime_error("reserved option");
 }
 struct Config {
     fs::path encoder;
-    std::wstring options, encoderOptions;
+    NativeString options, encoderOptions;
     size_t capacity;
     DWORD timeout;
     BuiltinEncoderSettings builtin;
@@ -126,17 +82,17 @@ struct Config {
         writeStateFile = stateFilesEnabled();
         passthrough = passthroughEnabled();
         dataBroadcast = dataBroadcastEnabled();
-        auto encoderPath = readSetting(L"EncoderPath", L"");
+        auto encoderPath = readSetting(TSR_T("EncoderPath"), TSR_T(""));
         useBuiltin = encoderPath.empty();
         if (!useBuiltin) encoder = resolve(encoderPath);
-        options = readSetting(L"TsreplaceOptions", L"");
+        options = readSetting(TSR_T("TsreplaceOptions"), TSR_T(""));
         encoderOptions = readEncoderOptions();
-        capacity = static_cast<size_t>(std::clamp(GetPrivateProfileIntW(L"SET", L"QueueMiB", 64, iniPath().c_str()), minQueueMiB, maxQueueMiB)) * 1024 * 1024;
-        timeout = std::clamp(GetPrivateProfileIntW(L"SET", L"StopTimeoutSec", 60, iniPath().c_str()), 1u, 600u) * 1000;
+        capacity = static_cast<size_t>(std::clamp(readNumber(TSR_T("QueueMiB"), 64), minQueueMiB, maxQueueMiB)) * 1024 * 1024;
+        timeout = std::clamp(readNumber(TSR_T("StopTimeoutSec"), 60), 1u, 600u) * 1000;
         builtin.backend = readBackend();
-        builtin.bitrateKbps = static_cast<int>(std::clamp(GetPrivateProfileIntW(L"SET", L"BuiltinBitrateKbps", 4000, iniPath().c_str()), 100u, 50000u));
-        builtin.gop = static_cast<int>(std::clamp(GetPrivateProfileIntW(L"SET", L"BuiltinGop", 60, iniPath().c_str()), 1u, 600u));
-        builtin.threads = static_cast<int>(std::min(GetPrivateProfileIntW(L"SET", L"BuiltinThreads", 0, iniPath().c_str()), 16u));
+        builtin.bitrateKbps = static_cast<int>(std::clamp(readNumber(TSR_T("BuiltinBitrateKbps"), 4000), 100u, 50000u));
+        builtin.gop = static_cast<int>(std::clamp(readNumber(TSR_T("BuiltinGop"), 60), 1u, 600u));
+        builtin.threads = static_cast<int>(std::min(readNumber(TSR_T("BuiltinThreads"), 0), 16u));
         parseTsOptions(options, useBuiltin, builtin);
     }
 };

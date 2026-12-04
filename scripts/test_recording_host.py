@@ -4,6 +4,7 @@ import random
 import re
 import ctypes as C
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,10 +12,20 @@ import time
 from pathlib import Path
 from test_internal_encoder_eof import run, video_pts, audio_packets
 
+WINDOWS = os.name == "nt"
+PLUGIN, HOST, INI = ("Write_TSReplac.dll", "TSReplacHost.exe", "Write_TSReplac.ini") if WINDOWS else ("Write_TSReplac.so", "TSReplacHost", "Write_TSReplac.so.ini")
+command_line = subprocess.list2cmdline if WINDOWS else shlex.join
+# The CPU encoder of the Windows build, and the one in the FFmpeg of Debian and Ubuntu.
+CPU_ENCODERS = ("Encoder: libopenh264", "Encoder: libx264")
+
+
+def on_cpu(log):
+    return any(encoder in log for encoder in CPU_ENCODERS)
+
 
 class Api:
     def __init__(self, path):
-        self.dll = C.WinDLL(str(path))
+        self.dll = (C.WinDLL if WINDOWS else C.CDLL)(str(path))
         signatures = {
             "CreateCtrl": [C.POINTER(C.c_uint32)], "DeleteCtrl": [C.c_uint32],
             "StartSave": [C.c_uint32, C.c_wchar_p, C.c_int, C.c_uint64],
@@ -47,13 +58,14 @@ class Api:
 
 
 def configure(runtime, **values):
-    defaults = dict(HostPath="TSReplacHost.exe", EncoderPath="", EncoderOptions="",
+    defaults = dict(HostPath=HOST, EncoderPath="", EncoderOptions="",
                     TsreplaceOptions="--service 101", BuiltinEncoder="cpu", BuiltinBitrateKbps=1000,
                     BuiltinThreads=2, QueueMiB=64, StopTimeoutSec=30, WriteStateFile=1)
     defaults.update(values)
-    ini = runtime / "Write_TSReplac.ini"
-    ini.write_text("[SET]\n" + "".join(f"{key}={value}\n" for key, value in defaults.items() if value is not None), encoding="utf-16")
-    C.windll.kernel32.WritePrivateProfileStringW(None, None, None, str(ini))
+    ini = runtime / INI
+    ini.write_text("[SET]\n" + "".join(f"{key}={value}\n" for key, value in defaults.items() if value is not None), encoding="utf-16" if WINDOWS else "utf-8")
+    if WINDOWS: C.windll.kernel32.WritePrivateProfileStringW(None, None, None, str(ini))
+    else: os.environ["WRITE_TSREPLAC_INI"] = str(ini)  # Otherwise the INI is expected in the EDCB settings directory.
 
 
 def state(path):
@@ -65,19 +77,25 @@ def wait(host, path, expected=0):
     assert expected is None or result.returncode == expected, (path, result.returncode, state(path))
 
 
-def record_child(runtime, source, output):
+def record_child(runtime, source, output, may_fail=False):
     # Process exit immediately after StopSave must not terminate the finishing Host.
-    api = Api(runtime / "Write_TSReplac.dll")
+    api = Api(runtime / PLUGIN)
     control = api.create()
     assert api.StartSave(control, str(output), 0, 0)
-    api.feed(control, source.read_bytes())
+    try:
+        api.feed(control, source.read_bytes())
+    except AssertionError:
+        # An encoder that is missing can end the recording before all of the input is sent.
+        if not may_fail: raise
+        api.DeleteCtrl(control)
+        return
     tick = time.perf_counter()
     assert api.StopSave(control)
     elapsed = time.perf_counter() - tick
     assert elapsed < 0.5, elapsed
     assert api.DeleteCtrl(control)
     import _ctypes
-    _ctypes.FreeLibrary(api.dll._handle)
+    (_ctypes.FreeLibrary if WINDOWS else _ctypes.dlclose)(api.dll._handle)
     print(f"StopSave + DLL unload: stop_ms={elapsed * 1000:.1f}", flush=True)
 
 
@@ -103,7 +121,7 @@ def damage(data, probability, seed=2):
 def damaged_inputs(ffmpeg, host, runtime, sources):
     """Broken input must not end the recording: later audio and video are still saved."""
     configure(runtime)
-    api = Api(runtime / "Write_TSReplac.dll")
+    api = Api(runtime / PLUGIN)
     resized = runtime / "resized.ts"
     # Same service and PIDs, continuing after the first eight seconds in another size and aspect.
     run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30000/1001",
@@ -186,7 +204,7 @@ def data_broadcast(ffmpeg, host, runtime, sources):
             configure(runtime, **settings)
             target = runtime / f"data-{name}-{case}.ts"
             target.unlink(missing_ok=True)
-            api = Api(runtime / "Write_TSReplac.dll")
+            api = Api(runtime / PLUGIN)
             control = api.create()
             assert api.StartSave(control, str(target), 0, 0)
             api.feed(control, data)
@@ -206,7 +224,7 @@ def data_broadcast(ffmpeg, host, runtime, sources):
 
 def other_codecs(ffmpeg, host, runtime, mpeg2):
     """H.264/HEVC input is stored unchanged by default, and re-encoded correctly on request."""
-    api = Api(runtime / "Write_TSReplac.dll")
+    api = Api(runtime / PLUGIN)
 
     def record(name, data, **settings):
         configure(runtime, **settings)
@@ -254,7 +272,7 @@ def other_codecs(ffmpeg, host, runtime, mpeg2):
     assert "MPEG-2 video" in log and "passthrough" not in log, log
     assert pmt_streams(target.read_bytes())[0x100] == 0x1b
     validate(ffmpeg, mpeg2, target)
-    hevc = subprocess.list2cmdline(["-y", "-f", "mpegts", "-i", "-", "-copyts", "-start_at_zero", "-map", "0:v:0", "-an", "-c:v", "libx265",
+    hevc = command_line(["-y", "-f", "mpegts", "-i", "-", "-copyts", "-start_at_zero", "-map", "0:v:0", "-an", "-c:v", "libx265",
                                     "-preset", "ultrafast", "-x265-params", "log-level=error", "-b:v", "1M", "-g", "30", "-f", "mpegts", "-"])
     for name, codec, settings in (("h264", 0x1b, {}), ("hevc", 0x1b, {}),
                                   ("h264", 0x24, dict(EncoderPath=ffmpeg, EncoderOptions=hevc))):
@@ -270,26 +288,26 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
         configure(runtime, **settings)
         target = runtime / f"backend-{name}.ts"
         target.unlink(missing_ok=True)
-        run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, source, target], timeout=30)
+        run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, source, target, *["--may-fail"] * (expected != 0)], timeout=30)
         wait(host, target, expected)
         assert Path(str(target) + ".failed.txt").exists() == (expected != 0)
         return target, Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
 
-    fallback, cpu = "no GPU encoder is available, using the CPU instead", "Encoder: libopenh264"
+    fallback = "no GPU encoder is available, using the CPU instead"
     backends = {"nvenc": "Encoder: h264_nvenc", "amf": "Encoder: h264_amf"}
     target, log = record("cpu", sources[0], BuiltinEncoder="cpu")
-    assert cpu in log and "NVENC" not in log and "AMF" not in log, log
+    assert on_cpu(log) and "NVENC" not in log and "AMF" not in log, log
     # Asking for one GPU encoder either uses exactly that one or fails the recording.
     available = []
     for name, encoder in backends.items():
         target = runtime / f"backend-{name}.ts"
         configure(runtime, BuiltinEncoder=name)
         target.unlink(missing_ok=True)
-        run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, sources[0], target], timeout=30)
+        run([sys.executable, Path(__file__).resolve(), "--record-child", runtime, sources[0], target, "--may-fail"], timeout=30)
         wait(host, target, None)
         log = Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace")
         failed = Path(str(target) + ".failed.txt").exists()
-        assert cpu not in log and failed == (f"ERROR: open {name.upper()}" in log) != (encoder in log), log
+        assert not on_cpu(log) and failed == (f"ERROR: open {name.upper()}" in log) != (encoder in log), log
         if not failed: available.append(name)
     # The NVIDIA driver hides every GPU from processes with this variable. Without a driver it changes nothing.
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -298,23 +316,23 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
             target, log = record(f"fallback-{source.stem}", source, BuiltinEncoder="auto")
             assert "NVENC is not available" in log, log
             if "amf" in available: assert backends["amf"] in log and fallback not in log, log
-            else: assert "AMF is not available" in log and fallback in log and cpu in log, log
+            else: assert "AMF is not available" in log and fallback in log and on_cpu(log), log
             validate(ffmpeg, source, target)
         target, log = record("nvenc-required", sources[0], 1, BuiltinEncoder="nvenc")
-        assert "ERROR: open NVENC" in log and cpu not in log, log
+        assert "ERROR: open NVENC" in log and not on_cpu(log), log
         print("PASS without NVENC: auto uses the next encoder without losing video, nvenc fails the recording", flush=True)
     finally:
         del os.environ["CUDA_VISIBLE_DEVICES"]
     for name, value in (("auto", "auto"), ("default", None)):
         target, log = record(name, sources[0], BuiltinEncoder=value)
-        assert (backends[available[0]] if available else cpu) in log, log
+        assert backends[available[0]] in log if available else on_cpu(log), log
         validate(ffmpeg, sources[0], target)
     # GPU encoders cannot encode pictures this small, which must also reach the fallback.
     small = runtime / "small.ts"
     run([ffmpeg, "-v", "error", "-y", "-i", sources[0], "-map", "0:v", "-map", "0:a", "-c:a", "copy", "-vf", "scale=96:32",
          "-c:v", "mpeg2video", "-b:v", "5M", "-mpegts_service_id", "101", "-f", "mpegts", small])
     target, log = record("small", small, BuiltinEncoder="auto")
-    assert fallback in log and cpu in log, log
+    assert fallback in log and on_cpu(log), log
     assert video_pts(ffmpeg, small) == video_pts(ffmpeg, target)
     # Every encoder must describe the colors as the input does, including when it does not describe them.
     for color in ("bt709", "smpte170m", "unknown"):
@@ -361,7 +379,7 @@ def real_time(ffmpeg, host, runtime):
          "-flags", "+ildct+ilme", "-vf", "setfield=tff", "-c:a", "aac", "-mpegts_service_id", "101", "-f", "mpegts", source])
     configure(runtime, BuiltinThreads=0, BuiltinBitrateKbps=4000)
     target.unlink(missing_ok=True)
-    api = Api(runtime / "Write_TSReplac.dll")
+    api = Api(runtime / PLUGIN)
     control = api.create()
     assert api.StartSave(control, str(target), 0, 0)
     tick = time.perf_counter()
@@ -375,7 +393,8 @@ def real_time(ffmpeg, host, runtime):
                            capture_output=True, check=True).stdout
     slices = sum(unit[0] & 31 in (1, 5) for unit in video.split(bytes([0, 0, 1]))[1:] if unit)
     frames = len(video_pts(ffmpeg, target))
-    assert slices == frames * min(os.cpu_count(), 4), (slices, frames)
+    if CPU_ENCODERS[0] in Path(str(target) + ".tsreplace.log").read_text(encoding="utf-8", errors="replace"):
+        assert slices == frames * min(os.cpu_count(), 4), (slices, frames)
     assert elapsed < seconds, f"slower than real time: {elapsed:.1f}s for {seconds}s"
     print(f"PASS 1440x1080 interlaced: {frames} frames, {slices // frames} slices, {seconds / elapsed:.1f}x real time", flush=True)
 
@@ -389,9 +408,9 @@ def main():
     args = parser.parse_args()
     runtime = args.work_dir.resolve() / "空白 日本語"
     runtime.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(args.plugin, runtime / "Write_TSReplac.dll")
-    shutil.copy2(args.host, runtime / "TSReplacHost.exe")
-    host = runtime / "TSReplacHost.exe"
+    shutil.copy2(args.plugin, runtime / PLUGIN)
+    shutil.copy2(args.host, runtime / HOST)
+    host = runtime / HOST
     configure(runtime)
     sources = []
     for mode in ("progressive", "interlaced"):
@@ -406,7 +425,7 @@ def main():
         run(command + ["-f", "mpegts", source])
         assert len(video_pts(args.ffmpeg, source)) == 240
         sources.append(source)
-    api = Api(runtime / "Write_TSReplac.dll")
+    api = Api(runtime / PLUGIN)
     control, second = api.create(), api.create()
     output, output2 = runtime / "録画.ts", runtime / "次の録画.ts"
     for path in (output, output2, runtime / "録画-(1).ts"): path.unlink(missing_ok=True)
@@ -463,7 +482,7 @@ def main():
     replacement = runtime / "replacement.ts"
     run([args.ffmpeg, "-v", "error", "-y", "-copyts", "-i", sources[0], "-map", "0:v:0", "-an",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-g", "30", "-f", "mpegts", replacement])
-    options = subprocess.list2cmdline([str(Path(__file__).resolve()), "--mock-encoder", str(replacement), "2"])
+    options = command_line([str(Path(__file__).resolve()), "--mock-encoder", str(replacement), "2"])
     configure(runtime, EncoderPath=sys.executable, EncoderOptions=options)
     detached = runtime / "detached.ts"
     detached.unlink(missing_ok=True)
@@ -473,7 +492,7 @@ def main():
     validate(args.ffmpeg, sources[0], detached)
     print("PASS external encoder: Host survives client process exit and DLL unload", flush=True)
     # Timeout must fail in the Host without blocking StopSave or leaking its encoder child.
-    options = subprocess.list2cmdline([str(Path(__file__).resolve()), "--mock-encoder", str(replacement), "30"])
+    options = command_line([str(Path(__file__).resolve()), "--mock-encoder", str(replacement), "30"])
     configure(runtime, EncoderPath=sys.executable, EncoderOptions=options, StopTimeoutSec=1)
     failed = runtime / "timeout.ts"
     failed.unlink(missing_ok=True)
@@ -490,7 +509,7 @@ if __name__ == "__main__":
         time.sleep(float(sys.argv[3]))
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
-    elif len(sys.argv) == 5 and sys.argv[1] == "--record-child":
-        record_child(*(Path(value) for value in sys.argv[2:]))
+    elif len(sys.argv) in (5, 6) and sys.argv[1] == "--record-child":
+        record_child(*(Path(value) for value in sys.argv[2:5]), may_fail=len(sys.argv) == 6)
     else:
         main()

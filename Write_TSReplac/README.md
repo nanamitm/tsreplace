@@ -2,6 +2,8 @@
 
 EDCB Write API対応のTS圧縮プラグインです。TVTestのEDCB Writeプラグイン対応機能からも使用できます。受信TSの映像を再エンコードし、音声・字幕などはtsreplace本体の処理で保持します。
 
+以下はWindows版の説明です。Linux版EDCBで使用する場合は「[Linux版](#linux版)」も参照してください。
+
 ## 構成
 
 ```text
@@ -169,6 +171,73 @@ python scripts/test_recording_host.py --plugin <Write_TSReplac.dll> --host <TSRe
 
 プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、データ放送の保存・除去を切り替えられること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。GPUを隠した状態での`auto`の切り替えも確認し、NVENCやAMFが使えるPCではその出力も検証します。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
 
+## Linux版
+
+Linux版EDCBの出力プラグインとしても使用できます。NVIDIA GPU（NVENC）での使用を想定し、使えなければCPUで圧縮します。録画処理・設定項目・付随ファイルはWindows版と同じで、この章には違いだけを記載します。AMD・IntelのGPUを使う内蔵エンコードには対応していません。
+
+### ビルドと導入
+
+FFmpegは静的リンクせず、ディストリビューションのライブラリを使用します。Ubuntu 24.04・Debianの例:
+
+```bash
+sudo apt install g++ cmake pkg-config libavcodec-dev libavformat-dev libavfilter-dev libswscale-dev libavutil-dev
+cmake -S Write_TSReplac -B Write_TSReplac/build/linux -DCMAKE_BUILD_TYPE=Release
+cmake --build Write_TSReplac/build/linux -j
+ctest --test-dir Write_TSReplac/build/linux --output-on-failure
+sudo cmake --install Write_TSReplac/build/linux
+```
+
+`Write_TSReplac.so`と`TSReplacHost`を`/usr/local/lib/edcb`へ配置します。EDCBを別の場所にインストールした場合は、`cmake`に`-DEDCB_LIB_ROOT=<プラグインの場所>`と`-DEDCB_INI_ROOT=<設定の場所>`を指定してください。導入後、EDCBの録画設定の出力プラグインで`Write_TSReplac.so`を選択します。FFmpegのバージョンが変わるOSの更新後は、ビルドし直してください。
+
+NVENCにはNVIDIAの公式ドライバー（`libnvidia-encode.so.1`を含むもの）が必要です。EDCBを実行するユーザーから使えることは、次のコマンドで確認できます。
+
+```bash
+ffmpeg -f lavfi -i testsrc2=size=1440x1080:rate=30 -t 2 -pix_fmt yuv420p -c:v h264_nvenc -f null -
+```
+
+CPUでの圧縮には、FFmpegにlibx264があればlibx264（UbuntuとDebianはこちら）、OpenH264があればOpenH264を使用します。両方あればOpenH264を優先します。
+
+### 設定
+
+設定ファイルは`/var/local/edcb/Write_TSReplac.so.ini`（UTF-8）です。なければ全項目を既定値で使用します。設定画面はなく、EDCBのWebUI（legacy）の「出力PlugIn設定」から変更できます（`legacy/util.lua`の`ALLOW_SETTING`で設定の変更を許可している場合）。テキストエディターでも編集できます。
+
+```ini
+[SET]
+BuiltinEncoder=auto
+BuiltinBitrateKbps=4000
+```
+
+- `HostPath`と`EncoderPath`の相対パスは、INIではなく`Write_TSReplac.so`のあるフォルダーが基準です。`HostPath`の既定は`TSReplacHost`です。
+- `EncoderOptions`と`TsreplaceOptions`の引用符は、シェルと同じ規則（`'…'`、`"…"`、`\`）で解釈します。変数やワイルドカードは展開しません。
+- `DarkMode`はありません。`BuiltinEncoder=amf`は、AMFを組み込んだFFmpegでなければ録画に失敗します。
+- 環境変数`WRITE_TSREPLAC_INI`で、別のINIを指定できます（動作確認用）。
+
+### 動作の違い
+
+- HostはEDCBのプロセスから切り離して動作し、`EpgDataCap_Bon`の終了後も保存を続けます。ただしsystemdのサービスとしては同じグループに属します。サービスの停止時は`SIGTERM`では中断せず、録画の終了を受けて残りを処理しますが、ユニットファイルの`TimeoutStopSec`を過ぎるとsystemdに強制終了され、`.failed.txt`も作成されません。`StopTimeoutSec`より長い値にしてください。
+- 録画中のファイルはEDCB本体と同じ方法（`flock`）でロックします。上書きを指定しても、他の録画が書き込み中のファイルは上書きせず、`-(1)`などを付けた名前で保存します。
+- ファイル名の上限は255バイト（日本語で約85文字）です。録画名が長く、`.tsreplace.log`などを付けると上限を超える場合は、付随ファイルの名前だけを`<録画名の先頭>~<8桁の16進数>.tsreplace.log`のように短縮します。`--wait`には録画ファイルの名前をそのまま指定してください。
+
+後処理からの待機例（`WriteStateFile=1`を設定。録画後実行batのシェルスクリプトなど）:
+
+```bash
+if /usr/local/lib/edcb/TSReplacHost --wait "$FilePath" --timeout 600; then
+  : # ファイル保存完了。ここで後処理を実行
+fi
+```
+
+`--wait`の終了コードはWindows版と同じで、既定では`/var/local/edcb/Write_TSReplac.so.ini`を参照します。
+
+### 検証
+
+CTestは実際の`.so`とHostを使い、EDCBと同じ方法での読み込み、INIの形式、最長のファイル名、ロック、並列録画、Hostの切り離しとシグナル、Hostが失われた場合の検出を確認します。実TSを生成した検証はWindows版と同じスクリプトです（`ffmpeg`コマンドが別途必要）。
+
+```bash
+python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg "$(command -v ffmpeg)"
+```
+
+WSL2のUbuntu 24.04（FFmpeg 6.1、NVIDIA RTX A4000）で、上記と実放送TSの圧縮を確認しています。チューナーを使ったLinux版EDCBでの録画、systemdのサービスとしての動作、長時間録画は別途確認が必要です。
+
 ## ライセンス
 
-本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clause、NVENC用のヘッダー（nv-codec-headers）とAMFのヘッダーはMITです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。
+本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clause、NVENC用のヘッダー（nv-codec-headers）とAMFのヘッダーはMITです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。Linux版はFFmpegを同梱せず、各環境のライブラリとそのライセンスに従います。Windows版の静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。

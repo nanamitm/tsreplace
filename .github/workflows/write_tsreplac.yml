@@ -7,6 +7,8 @@ on:
       - 'app/**'
       - 'build-cli.ps1'
       - 'scripts/test_static_cli.py'
+      - 'scripts/test_recording_host.py'
+      - 'scripts/test_internal_encoder_eof.py'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
     paths:
@@ -14,6 +16,8 @@ on:
       - 'app/**'
       - 'build-cli.ps1'
       - 'scripts/test_static_cli.py'
+      - 'scripts/test_recording_host.py'
+      - 'scripts/test_internal_encoder_eof.py'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
 
@@ -59,3 +63,31 @@ jobs:
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/openh264/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/ffnvcodec/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/amd-amf/copyright
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config ffmpeg \
+            libavcodec-dev libavformat-dev libavfilter-dev libswscale-dev libavutil-dev
+      - name: Build
+        run: |
+          cmake -S Write_TSReplac -B Write_TSReplac/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build Write_TSReplac/build/linux
+      - name: Test plugin ABI and processes
+        run: ctest --test-dir Write_TSReplac/build/linux --output-on-failure
+      - name: Test recordings with the CPU encoder
+        run: >-
+          python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
+          --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg /usr/bin/ffmpeg --work-dir work/recording-host-test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Write_TSReplac-ubuntu-24.04-x64
+          path: |
+            Write_TSReplac/build/linux/Write_TSReplac.so
+            Write_TSReplac/build/linux/TSReplacHost
+            Write_TSReplac/README.md
+            Write_TSReplac/LICENSE
