@@ -1812,6 +1812,10 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
             buf.push_back(0x00);
         } else if (m_removeTypeD && streamType == RGYTSStreamType::TYPE_D) {
             // 出力しない
+        } else if (pos + 5 + esInfoLength > tableLen) {
+            // 長さの値が不正で記述子がセクションに収まらないので、ここまでの内容で出力する
+            AddMessage(RGY_LOG_WARN, _T("Invalid ES info length %d in PMT (pid 0x%04x).\n"), esInfoLength, esPid);
+            break;
         } else {
             buf.insert(buf.end(), table + pos, table + pos + 5 + esInfoLength);
         }
