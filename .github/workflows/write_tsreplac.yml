@@ -10,6 +10,7 @@ on:
       - 'scripts/test_recording_host.py'
       - 'scripts/test_internal_encoder_eof.py'
       - 'scripts/test_encoder_process.py'
+      - 'scripts/test_host_watchdog.py'
       - 'scripts/test_replace_output.py'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'scripts/test_recording_host.py'
       - 'scripts/test_internal_encoder_eof.py'
       - 'scripts/test_encoder_process.py'
+      - 'scripts/test_host_watchdog.py'
       - 'scripts/test_replace_output.py'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
@@ -100,6 +102,10 @@ jobs:
         run: >-
           python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
           --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg /usr/bin/ffmpeg --work-dir work/recording-host-test
+      - name: Test Host watchdog process cleanup
+        run: >-
+          python3 scripts/test_host_watchdog.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
+          --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg /usr/bin/ffmpeg --work-dir work/host-watchdog-test
       - uses: actions/upload-artifact@v7
         with:
           name: Write_TSReplac-ubuntu-24.04-x64
