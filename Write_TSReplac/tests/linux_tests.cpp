@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
             // Options only known to the core are rejected by the Host, which logs the reason.
             for (const char* options : {"--service -12", "--service 101abc", "--service"}) {
                 set("TsreplaceOptions", options);
-                check(!api.begin(first.id, root / "bad-service.ts"), options);
+                check(!api.begin(first.id, root / "rejected" / "bad.ts"), options);
             }
             set("TsreplaceOptions", "");
             // A Host must not keep descriptors of this process open, for example a tuner device.
