@@ -228,13 +228,15 @@ struct TSRReplaceParams {
 struct TSRPidCutState {
     bool keepPES = false;
     bool seenPUSI = false;
-    bool tailTrimReached = false; // このPIDで末尾トリム以降のPESを確認したか。
-    // 音声は次の PUSI で cut 境界が確定するため、1 PES だけ出力を保留する。
+    bool tailTrimPESFound = false; // 末尾トリム位置以降のPTSをもつPESを確認したか。
+    bool tailTrimReached = false;  // このPIDの出力を、末尾トリム位置まで終えたか。
+    // 音声はフレーム単位でカットするため、PES全体が揃うまで出力を保留する。
     std::vector<std::vector<uint8_t>> heldPackets;
     std::vector<uint8_t> heldPESData;
-    TSRADTSChainState adtsChain;
-    bool heldNeedsFrontTrim = false;
-    bool resyncNeeded = true;
+    int64_t heldPTS = TIMESTAMP_INVALID_VALUE;
+    int64_t heldSourceClock = TIMESTAMP_INVALID_VALUE;
+    TSRADTSParser adtsParser;
+    bool keepFrame = false; // 最後に始まったフレームを出力するか。
 };
 
 class TSReplace {
@@ -264,8 +266,11 @@ protected:
     RGY_ERR initOutputThread();     // ファイル出力用の非同期書き込みスレッドを初期化する
     RGY_ERR flushOutputBuffer();    // 蓄積した出力バッファを書き込みキューへ送る
     RGY_ERR writePacket(RGYTSPacket *pkt);
-    RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool truncateTail);
-    RGY_ERR flushHeldADTSPES(bool truncateTail = false);
+    bool isCutADTSAudio(uint16_t pid) const;
+    bool keepADTSFrame(int64_t pts, int64_t sourceClock) const;
+    RGY_ERR holdADTSPacket(const RGYTSPacket *pkt, int64_t pts, int64_t sourceClock);
+    RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool dropIncompleteFrame);
+    RGY_ERR flushHeldADTSPES(bool dropIncompleteFrame = false);
     void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
     RGY_ERR writeReplacedPAT(const RGYTS_PAT *pat);
@@ -379,6 +384,8 @@ protected:
     TSRCutTimeline m_cut; // CM カット用のタイムライン
     TSRContinuityRewriter m_ccRewriter; // CM カット時の continuity_counter 再構成
     std::unordered_map<uint16_t, TSRPidCutState> m_pidCutState; // PID ごとの PES 出力状態
+    bool m_outputStarted; // 出力開始点に達したか
+    std::vector<uint8_t> m_audioBeforeStart; // 出力開始点に達する前に確定した音声
     decltype(parse_nal_unit_h264_c) *m_parseNalH264; // H.264用のnal unit分解関数へのポインタ
 
     decltype(parse_nal_unit_hevc_c) *m_parseNalHevc; // HEVC用のnal unit分解関数へのポインタ

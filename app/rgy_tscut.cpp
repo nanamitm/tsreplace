@@ -233,14 +233,10 @@ int64_t tsrPESCutReferenceTimestamp(int64_t pts, int64_t sourceClock) {
     return pts != TIMESTAMP_INVALID_VALUE ? pts : sourceClock;
 }
 
-void TSRADTSChainState::reset() {
-    frameRemaining = 0;
-    headerPrefix.clear();
-}
-
 namespace {
 
-bool parseADTSFrameLength(const uint8_t *data, size_t size, size_t& frameLength) {
+bool parseADTSHeader(const uint8_t *data, size_t size, size_t& frameLength, int64_t& duration) {
+    static const int SAMPLE_RATES[13] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
     if (data == nullptr || size < RGYAACHeader::HEADER_BYTE_SIZE
         || data[0] != 0xff || (data[1] & 0xf6) != 0xf0) {
         return false;
@@ -255,108 +251,132 @@ bool parseADTSFrameLength(const uint8_t *data, size_t size, size_t& frameLength)
     if (frameLength < headerSize) {
         return false;
     }
+    duration = (int64_t)1024 * ((data[6] & 0x03) + 1) * 90000 / SAMPLE_RATES[sampleRateIndex];
     return true;
+}
+
+int64_t addTimestamp33(int64_t timestamp, int64_t offset) {
+    return (timestamp == TIMESTAMP_INVALID_VALUE) ? timestamp : ((timestamp + offset) & ((int64_t{ 1 } << 33) - 1));
 }
 
 } // namespace
 
-TSRADTSWalkResult tsrWalkADTSPayload(const uint8_t *payload, size_t size, TSRADTSChainState& state) {
-    TSRADTSWalkResult result = { true, 0 };
-    if (payload == nullptr && size > 0) {
-        result.valid = false;
-        state.reset();
-        return result;
-    }
-    if (size == 0) {
-        return result;
-    }
-
-    size_t pos = 0;
-    if (state.frameRemaining > 0) {
-        const auto consume = std::min(state.frameRemaining, size);
-        state.frameRemaining -= consume;
-        pos += consume;
-        if (state.frameRemaining == 0) {
-            result.lastCompleteOffset = pos;
-        }
-    }
-
-    if (state.frameRemaining == 0 && !state.headerPrefix.empty()) {
-        if (state.headerPrefix.size() >= RGYAACHeader::HEADER_BYTE_SIZE) {
-            result.valid = false;
-            state.reset();
-            return result;
-        }
-        const auto needed = RGYAACHeader::HEADER_BYTE_SIZE - state.headerPrefix.size();
-        const auto consume = std::min(needed, size - pos);
-        if (consume > 0) {
-            state.headerPrefix.insert(state.headerPrefix.end(), payload + pos, payload + pos + consume);
-        }
-        pos += consume;
-        if (state.headerPrefix.size() < RGYAACHeader::HEADER_BYTE_SIZE) {
-            return result;
-        }
-        size_t frameLength = 0;
-        if (!parseADTSFrameLength(state.headerPrefix.data(), state.headerPrefix.size(), frameLength)) {
-            result.valid = false;
-            state.reset();
-            return result;
-        }
-        const auto consumedHeader = state.headerPrefix.size();
-        state.headerPrefix.clear();
-        state.frameRemaining = frameLength - consumedHeader;
-        const auto consumeFrame = std::min(state.frameRemaining, size - pos);
-        state.frameRemaining -= consumeFrame;
-        pos += consumeFrame;
-        if (state.frameRemaining == 0) {
-            result.lastCompleteOffset = pos;
-        }
-    }
-
-    while (pos < size) {
-        const auto available = size - pos;
-        if (available < RGYAACHeader::HEADER_BYTE_SIZE) {
-            state.headerPrefix.assign(payload + pos, payload + size);
-            break;
-        }
-        size_t frameLength = 0;
-        if (!parseADTSFrameLength(payload + pos, available, frameLength)) {
-            result.valid = false;
-            state.reset();
-            return result;
-        }
-        const auto consume = std::min(frameLength, available);
-        pos += consume;
-        state.frameRemaining = frameLength - consume;
-        if (state.frameRemaining == 0) {
-            result.lastCompleteOffset = pos;
-        }
-    }
-    return result;
+void TSRADTSParser::reset() {
+    *this = TSRADTSParser();
 }
 
-bool tsrFindADTSSync(const uint8_t *payload, size_t size, size_t& offset) {
-    offset = 0;
-    if (payload == nullptr) {
-        return false;
+void TSRADTSParser::startFrame(const uint8_t *header, bool continuous) {
+    int64_t duration = 0;
+    parseADTSHeader(header, RGYAACHeader::HEADER_BYTE_SIZE, m_frameRemaining, duration);
+    m_nextPTS = addTimestamp33(m_framePTS, duration);
+    if (continuous) { // 直前のフレームの直後にあるヘッダだけを、確かなものとして記憶する
+        m_fixedHeader.assign(header, header + 4);
+        m_fixedHeader[3] &= 0xf0;
     }
-    for (size_t pos = 0; pos + RGYAACHeader::HEADER_BYTE_SIZE <= size; pos++) {
-        size_t frameLength = 0;
-        if (parseADTSFrameLength(payload + pos, size - pos, frameLength)) {
-            const auto remaining = size - pos;
-            if (frameLength <= remaining
-                && remaining - frameLength >= RGYAACHeader::HEADER_BYTE_SIZE) {
-                size_t nextFrameLength = 0;
-                if (!parseADTSFrameLength(payload + pos + frameLength,
-                    remaining - frameLength, nextFrameLength)) {
-                    continue;
-                }
+}
+
+// posから先で、ADTSヘッダの位置を探す。音声データの中にも同期語と同じ並びが現れるので、
+// 直前までのヘッダと一致するものか、次のフレームのヘッダも確認できるものを採用する。
+bool TSRADTSParser::findSync(const uint8_t *payload, size_t size, size_t& pos) {
+    enum { KNOWN_HEADER, NEXT_HEADER, ANY_HEADER };
+    for (const auto mode : { KNOWN_HEADER, NEXT_HEADER, ANY_HEADER }) {
+        if (m_fixedHeader.empty() ? mode == KNOWN_HEADER : mode == ANY_HEADER) {
+            continue;
+        }
+        for (size_t i = pos; i + RGYAACHeader::HEADER_BYTE_SIZE <= size; i++) {
+            size_t frameLength = 0, nextLength = 0;
+            int64_t duration = 0;
+            if (!parseADTSHeader(payload + i, size - i, frameLength, duration)) {
+                continue;
             }
-            offset = pos;
+            if (mode == KNOWN_HEADER
+                && (memcmp(payload + i, m_fixedHeader.data(), 3) != 0 || (payload[i + 3] & 0xf0) != m_fixedHeader[3])) {
+                continue;
+            }
+            const auto remaining = size - i;
+            const auto nextAvailable = frameLength + RGYAACHeader::HEADER_BYTE_SIZE <= remaining;
+            if (nextAvailable ? !parseADTSHeader(payload + i + frameLength, remaining - frameLength, nextLength, duration)
+                              : mode == NEXT_HEADER) {
+                continue;
+            }
+            m_syncFailures = 0;
+            pos = i;
             return true;
         }
     }
+    if (++m_syncFailures >= 8) { // 音声の形式が変わった可能性がある
+        m_fixedHeader.clear();
+    }
     return false;
+}
+
+std::vector<TSRADTSUnit> TSRADTSParser::parse(const uint8_t *payload, size_t size, int64_t pts) {
+    std::vector<TSRADTSUnit> units;
+    if (payload == nullptr || size == 0) {
+        return units;
+    }
+    size_t pos = 0;
+    if (m_synced && m_frameRemaining > 0) {
+        units.push_back({ 0, false, TIMESTAMP_INVALID_VALUE });
+        pos = std::min(m_frameRemaining, size);
+        m_frameRemaining -= pos;
+    } else if (m_synced && !m_headerPrefix.empty()) {
+        units.push_back({ 0, false, TIMESTAMP_INVALID_VALUE });
+        const auto prefixSize = m_headerPrefix.size();
+        const auto consume = std::min(RGYAACHeader::HEADER_BYTE_SIZE - prefixSize, size);
+        m_headerPrefix.insert(m_headerPrefix.end(), payload, payload + consume);
+        if (m_headerPrefix.size() < RGYAACHeader::HEADER_BYTE_SIZE) {
+            return units;
+        }
+        size_t frameLength = 0;
+        int64_t duration = 0;
+        m_synced = parseADTSHeader(m_headerPrefix.data(), m_headerPrefix.size(), frameLength, duration);
+        if (m_synced) {
+            startFrame(m_headerPrefix.data(), true);
+            m_frameRemaining -= prefixSize;
+            pos = std::min(m_frameRemaining, size);
+            m_frameRemaining -= pos;
+        }
+        m_headerPrefix.clear();
+    }
+
+    bool continuous = true;
+    while (pos < size) {
+        size_t frameLength = 0;
+        int64_t duration = 0;
+        const auto available = size - pos;
+        if (!m_synced || (available >= RGYAACHeader::HEADER_BYTE_SIZE
+            && !parseADTSHeader(payload + pos, available, frameLength, duration))) {
+            // データが欠けているので、次のヘッダを探す。それまでの部分は直前のフレームの続きとして扱う。
+            auto syncPos = pos;
+            m_synced = findSync(payload, size, syncPos);
+            if (!m_synced) {
+                if (units.empty()) { // フレームの位置が分からないので、PES全体をPTSで判定する
+                    units.push_back({ 0, pts != TIMESTAMP_INVALID_VALUE, pts });
+                }
+                return units;
+            }
+            if (units.empty() && syncPos > 0) {
+                units.push_back({ 0, false, TIMESTAMP_INVALID_VALUE });
+            }
+            pos = syncPos;
+            continuous = false;
+            continue;
+        }
+        m_framePTS = (pts != TIMESTAMP_INVALID_VALUE) ? pts : m_nextPTS;
+        pts = TIMESTAMP_INVALID_VALUE; // PESのPTSは、最初に始まるフレームにだけ対応する
+        units.push_back({ pos, true, m_framePTS });
+        if (available < RGYAACHeader::HEADER_BYTE_SIZE) {
+            m_headerPrefix.assign(payload + pos, payload + size);
+            break;
+        }
+        startFrame(payload + pos, continuous);
+        continuous = true;
+        const auto consume = std::min(m_frameRemaining, available);
+        m_frameRemaining -= consume;
+        pos += consume;
+    }
+    return units;
 }
 
 bool tsrPacketizePES(uint16_t pid, const std::vector<uint8_t>& pesHeader,
