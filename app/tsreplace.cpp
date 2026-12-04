@@ -932,7 +932,8 @@ RGY_ERR TSReplaceVideo::fixPacketTimestamps(AVPacket *pkt) {
     return RGY_ERR_NONE;
 }
 
-RGY_ERR TSReplaceVideo::fillPackets() {
+// m_packetsの末尾に、次の映像パケットを追加する
+RGY_ERR TSReplaceVideo::readPackets() {
     {
         auto [err, pkt] = getSample();
         if (err != RGY_ERR_NONE) {
@@ -959,6 +960,31 @@ RGY_ERR TSReplaceVideo::fillPackets() {
                 memcpy(prev_packet->data + orig_pkt_size, pkt2->data, pkt2->size);
             } else {
                 m_packets.push_back(std::move(pkt2));
+            }
+        }
+    }
+    return RGY_ERR_NONE;
+}
+
+RGY_ERR TSReplaceVideo::fillPackets() {
+    if (auto err = readPackets(); err != RGY_ERR_NONE) {
+        return err;
+    }
+    const bool firstPackets = m_lastDTS == AV_NOPTS_VALUE;
+    if (firstPackets && m_packets.front()->pts != AV_NOPTS_VALUE) {
+        // mkv等では、Bフレームによる並べ替えの分だけ、先頭のパケットにDTSがないので、後続のDTSから逆算する
+        static const size_t MAX_REORDER_PACKETS = 16;
+        while (m_packets.back()->dts == AV_NOPTS_VALUE && m_packets.size() <= MAX_REORDER_PACKETS) {
+            if (auto err = readPackets(); err == RGY_ERR_MORE_DATA) {
+                break;
+            } else if (err != RGY_ERR_NONE) {
+                return err;
+            }
+        }
+        for (size_t i = m_packets.size() - 1; i > 0; i--) {
+            auto pkt = m_packets[i - 1].get();
+            if (pkt->pts != AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE && m_packets[i]->dts != AV_NOPTS_VALUE) {
+                pkt->dts = std::min(pkt->pts, m_packets[i]->dts - std::max<int64_t>(pkt->duration, 1));
             }
         }
     }
