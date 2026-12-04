@@ -1369,7 +1369,7 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
         m_queueInputReplace->setMaxCapacity(m_fileTSBufSize);
         AddMessage(RGY_LOG_DEBUG, _T("Create queue for input (replace).\n"));
     }
-    if (!m_queueInputPreAnalysis && !m_preAnalysisFin) {
+    if (!m_preAnalysisFin && !m_queueInputPreAnalysis) { // 事前解析の終了後は、キューは入力スレッドが破棄する
         m_queueInputPreAnalysis = std::make_unique<RGYQueueBuffer>();
         m_queueInputPreAnalysis->init(m_fileTSBufSize);
         m_queueInputPreAnalysis->setMaxCapacity(m_fileTSBufSize);

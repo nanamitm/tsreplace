@@ -418,7 +418,7 @@ public:
     }
     bool pushData(const uint8_t *data, int64_t addSize, int timeout) {
         //最初に決めた容量分までキューにデータがたまっていたら、キューに空きができるまで待機する
-        int wait = 0;
+        int64_t wait = 0;
         while (m_size >= m_maxCapacity) {
             ResetEvent(m_heEventPoped);
             const int wait_time = 16;
@@ -458,7 +458,9 @@ public:
         return copy_size;
     }
     void setEOF() {
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_EOF = true;
+        SetEvent(m_heEventPushed);
     }
     void setMaxCapacity(int64_t maxCapacity) {
         m_maxCapacity = maxCapacity;
@@ -468,10 +470,16 @@ public:
     }
 protected:
     int64_t popData(uint8_t *data, const int64_t maxSize) {
-        if (m_size == 0) return (m_EOF) ? -1 : 0;
-
+        // 空かどうかと終端かどうかの判定の間にデータが追加されないよう、ロックしてから判定する
         std::lock_guard<std::mutex> lock(m_mutex);
-        int64_t copy_size = (std::min)(maxSize, m_size);
+        if (m_size == 0) {
+            if (m_EOF) {
+                return -1;
+            }
+            ResetEvent(m_heEventPushed);
+            return 0;
+        }
+        int64_t copy_size = (std::min)(maxSize, m_size.load());
         memcpy(data, m_ptr + m_offset, (size_t)copy_size);
         m_offset += copy_size;
         m_size -= copy_size;
@@ -479,13 +487,12 @@ protected:
             m_offset = 0;
         }
         SetEvent(m_heEventPoped);
-        ResetEvent(m_heEventPushed);
         return copy_size;
     }
     uint8_t *m_ptr;
-    int64_t m_size;
+    std::atomic<int64_t> m_size;
     int64_t m_capacity;
-    int64_t m_maxCapacity;
+    std::atomic<int64_t> m_maxCapacity;
     int64_t m_offset;
     HANDLE m_heEventPoped; //キューからデータを取り出したときセットする
     HANDLE m_heEventPushed; //キューにデータが追加されたときセットする
