@@ -25,6 +25,7 @@
 //
 // ------------------------------------------------------------------------------------------
 
+#include <array>
 #include <memory>
 #include <vector>
 #include <thread>
@@ -3044,6 +3045,27 @@ static void show_help() {
     _ftprintf(stdout, _T("%s\n"), str.c_str());
 }
 
+// 同じファイルを指しているかどうか (NULや/dev/null等は除く)
+static bool is_same_regular_file(const tstring& path1, const tstring& path2) {
+    if (path1.empty() || path2.empty() || path1 == _T("-") || path2 == _T("-")
+        || rgy_path_is_windows_named_pipe(path1) || rgy_path_is_windows_named_pipe(path2)) {
+        return false;
+    }
+    std::error_code ec;
+    const auto p1 = std::filesystem::path(path1);
+    const auto p2 = std::filesystem::path(path2);
+    if (std::filesystem::exists(p1, ec) || std::filesystem::exists(p2, ec)) {
+        return std::filesystem::is_regular_file(p1, ec) && rgy_path_is_same(path1, path2);
+    }
+    // どちらもまだ存在しない場合は、パスで比較する
+    const auto c1 = std::filesystem::weakly_canonical(p1, ec);
+    if (ec) {
+        return false;
+    }
+    const auto c2 = std::filesystem::weakly_canonical(p2, ec);
+    return !ec && c1 == c2;
+}
+
 int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYParamLogLevel& loglevel) {
     std::vector<std::string> paramList;
     for (const auto& param : RGY_LOG_TYPE_STR) {
@@ -3474,6 +3496,22 @@ int _tmain(const int argc, const TCHAR **argv) {
         && rgy_path_is_same(prm.replacefile, prm.output)) {
         _ftprintf(stderr, _T("ERROR: output and replace file cannot be the same.\n"));
         return 1;
+    }
+
+    // 出力やログを、読み込むファイルに書き込まないようにする
+    if (is_same_regular_file(prm.output, prm.cutList)) {
+        _ftprintf(stderr, _T("ERROR: output and cut list file cannot be the same.\n"));
+        return 1;
+    }
+    const std::array<std::pair<const TCHAR *, const tstring *>, 4> files = {
+        std::make_pair(_T("input"), &prm.input), std::make_pair(_T("replace"), &prm.replacefile),
+        std::make_pair(_T("output"), &prm.output), std::make_pair(_T("cut list"), &prm.cutList)
+    };
+    for (const auto& file : files) {
+        if (is_same_regular_file(prm.logfile, *file.second)) {
+            _ftprintf(stderr, _T("ERROR: log and %s file cannot be the same.\n"), file.first);
+            return 1;
+        }
     }
 
     auto log = std::make_shared<RGYLog>(prm.logfile.length() > 0 ? prm.logfile.c_str() : nullptr, loglevel);
