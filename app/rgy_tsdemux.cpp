@@ -29,12 +29,13 @@
 #include "rgy_tsdemux.h"
 
 static const uint8_t TS_SYNC_BYTE = 0x47;
+static constexpr int TS_SYNC_CHECK_PACKETS = 32;
+static constexpr int TS_MAX_PACKET_SIZE = 204;
 
 template<int unit_size>
 int findsync_unit_size(const uint8_t *data, const int data_size, const bool unit_size_fixed) {
-    const int check_count = 32;
     int check_ret[unit_size] = { 0 };
-    const auto checksize = std::min(data_size, unit_size * check_count);
+    const auto checksize = std::min(data_size, unit_size * TS_SYNC_CHECK_PACKETS);
     const auto fin = std::min(data_size, unit_size);
     for (int pos = 0; pos < fin; pos++) {
         bool check = true;
@@ -914,6 +915,7 @@ std::tuple<RGY_ERR, std::vector<uniqueRGYTSPacket>> RGYTSPacketSplitter::split(v
 
     while ((int)m_readBuf.size() >= (m_packetSize ? m_packetSize : 188)) {
         // 同期が続く間は次のパケット先頭だけを確認し、外れた場合に再検索する。
+        const int previousPacketSize = m_packetSize;
         int offset = 0;
         if (!m_synced || m_readBuf.data()[0] != TS_SYNC_BYTE) {
             m_synced = false;
@@ -935,6 +937,12 @@ std::tuple<RGY_ERR, std::vector<uniqueRGYTSPacket>> RGYTSPacketSplitter::split(v
             }
         }
         if (offset < 0) {
+            // A sync candidate near the end may need the next input block to confirm it.
+            // The rest has already been searched and must not accumulate across calls.
+            constexpr size_t keep = TS_MAX_PACKET_SIZE * TS_SYNC_CHECK_PACKETS;
+            if (m_readBuf.size() > keep) {
+                m_readBuf.removeData(m_readBuf.size() - keep);
+            }
             return { RGY_ERR_NONE, std::move(packets) };
         }
 
@@ -943,6 +951,8 @@ std::tuple<RGY_ERR, std::vector<uniqueRGYTSPacket>> RGYTSPacketSplitter::split(v
             m_readBuf.removeData(offset);
         }
         if ((int)m_readBuf.size() < m_packetSize) {
+            // A single sync byte in a partial packet cannot determine the packet width yet.
+            m_packetSize = previousPacketSize;
             return { RGY_ERR_NONE, std::move(packets) };
         }
         m_synced = true;

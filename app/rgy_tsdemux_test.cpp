@@ -299,7 +299,39 @@ static bool testPESPayloadStart() {
     return true;
 }
 
+static bool testSyncAfterLongInvalidInput() {
+    for (const int unitSize : {188, 192, 204}) {
+        RGYTSPacketSplitter splitter;
+        splitter.init(nullptr);
+        auto packets = makePackets(unitSize, 80);
+        std::vector<uint8_t> invalid(64 * 1024, 0);
+        size_t received = 0;
+        for (int i = 0; i < 128; ++i) {
+            auto [err, out] = splitter.split(invalid.data(), invalid.size());
+            received += invalid.size();
+            if (err != RGY_ERR_NONE || !out.empty() || received - splitter.pos() > 32 * 204) return false;
+        }
+        // Start the first real packet in the tail of one input block, then finish it in the next.
+        constexpr size_t prefix = 70;
+        auto [firstErr, first] = splitter.split(packets.data(), prefix);
+        if (firstErr != RGY_ERR_NONE || !first.empty()) return false;
+        auto [err, rest] = splitter.split(packets.data() + prefix, packets.size() - prefix);
+        if (err != RGY_ERR_NONE || rest.size() != 80 || splitter.pos() != int64_t(received + packets.size())) {
+            std::fprintf(stderr, "After invalid input: width %d, recovered %zu packets, position %lld\n",
+                unitSize, rest.size(), static_cast<long long>(splitter.pos()));
+            return false;
+        }
+        for (size_t i = 0; i < rest.size(); ++i) {
+            const auto& bytes = rest[i]->packet;
+            if (bytes.size() != size_t(unitSize)
+                || !std::equal(bytes.begin(), bytes.end(), packets.begin() + i * unitSize)) return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!testSyncAfterLongInvalidInput()) { std::fprintf(stderr, "Sync buffer grew or failed to recover\n"); return 1; }
     if (!testPESPayloadStart()) { std::fprintf(stderr, "Invalid PES timestamp selection\n"); return 1; }
     if (!testMultiSectionPAT()) { std::fprintf(stderr, "Multi-section PAT selection failed\n"); return 1; }
     if (!testMalformedPMT()) { std::fprintf(stderr, "Malformed PMT replaced valid state\n"); return 1; }
