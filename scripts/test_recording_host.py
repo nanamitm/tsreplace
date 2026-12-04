@@ -184,6 +184,9 @@ def damaged_inputs(ffmpeg, host, runtime, sources):
     sync = bytearray(original)
     sync[188 * 5] = 0
     empty, moved, malformed = unusual_tables(original)
+    # The video of the first eight seconds is not received, so its picture format is unknown at first.
+    late_video = b"".join(original[pos:pos + 188] for pos in range(0, len(original), 188)
+                          if (original[pos + 1] & 31) << 8 | original[pos + 2] != 0x100) + resized.read_bytes()
     # Name, input, expected completion, minimum number of output video frames.
     cases = (("corrupt", damage(original, 0.005), 0, 225),
              ("first-sync-byte", bytes(sync), 0, 235),
@@ -193,7 +196,8 @@ def damaged_inputs(ffmpeg, host, runtime, sources):
              ("pcr-pid-change", pcr_with_audio(original), 0, 240),
              ("heavily-corrupt", damage(original, 0.05), None, 120),
              ("timestamps-restart", original + original, 1, 235),
-             ("resolution-change", original + resized.read_bytes(), 0, 475))
+             ("resolution-change", original + resized.read_bytes(), 0, 475),
+             ("late-video", late_video, 0, 235))
     for name, data, expected, frames in cases:
         target = runtime / f"damaged-{name}.ts"
         target.unlink(missing_ok=True)

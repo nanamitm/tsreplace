@@ -18,7 +18,7 @@ def run(command, **kwargs):
 
 
 def video_pts(ffmpeg, path):
-    output = run([ffmpeg, "-v", "error", "-copyts", "-i", path, "-map", "0:v:0",
+    output = run([ffmpeg, "-v", "error", "-analyzeduration", "30M", "-probesize", "50M", "-copyts", "-i", path, "-map", "0:v:0",
                   "-c", "copy", "-f", "framehash", "-"]).decode()
     return sorted(int(line.split(",")[2]) for line in output.splitlines()
                   if line and not line.startswith("#"))
