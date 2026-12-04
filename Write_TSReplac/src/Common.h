@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -35,10 +36,14 @@ inline NativeString readEncoderOptions() {
     return value.empty() ? NativeString(defaultEncoderOptions) : value;
 }
 // Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means auto.
-constexpr const NativeChar* backendNames[] = {TSR_T("auto"), TSR_T("nvenc"), TSR_T("amf"), TSR_T("cpu")};
+constexpr const NativeChar* backendNames[] = {TSR_T("auto"), TSR_T("nvenc"), TSR_T("amf"), TSR_T("cpu"),
+#ifndef _WIN32
+    TSR_T("vaapi"),
+#endif
+};
 inline BuiltinBackend readBackend() {
     const auto value = readSetting(TSR_T("BuiltinEncoder"), TSR_T(""));
-    for (int i = 0; i <= static_cast<int>(BuiltinBackend::Cpu); ++i)
+    for (size_t i = 0; i < std::size(backendNames); ++i)
         if (sameText(value, backendNames[i])) return static_cast<BuiltinBackend>(i);
     return BuiltinBackend::Auto;
 }
@@ -90,6 +95,9 @@ struct Config {
         capacity = static_cast<size_t>(std::clamp(readNumber(TSR_T("QueueMiB"), 64), minQueueMiB, maxQueueMiB)) * 1024 * 1024;
         timeout = std::clamp(readNumber(TSR_T("StopTimeoutSec"), 60), 1u, 600u) * 1000;
         builtin.backend = readBackend();
+#ifndef _WIN32
+        builtin.vaapiDevice = readSetting(TSR_T("VaapiDevice"), TSR_T(""));
+#endif
         builtin.bitrateKbps = static_cast<int>(std::clamp(readNumber(TSR_T("BuiltinBitrateKbps"), 4000), 100u, 50000u));
         builtin.gop = static_cast<int>(std::clamp(readNumber(TSR_T("BuiltinGop"), 60), 1u, 600u));
         builtin.threads = static_cast<int>(std::min(readNumber(TSR_T("BuiltinThreads"), 0), 16u));

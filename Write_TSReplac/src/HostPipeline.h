@@ -308,9 +308,15 @@ private:
                 encoderQueue.clear();
                 encoderQueued = 0;
             } else if (encoding) {
-                note(std::string("Encoder: built-in, ") + (config->builtin.backend == BuiltinBackend::Auto ? "NVENC or AMF if available, otherwise CPU" :
+#ifdef _WIN32
+                const char* automatic = "NVENC or AMF if available, otherwise CPU";
+#else
+                const char* automatic = "NVENC, AMF or VAAPI if available, otherwise CPU";
+#endif
+                note(std::string("Encoder: built-in, ") + (config->builtin.backend == BuiltinBackend::Auto ? automatic :
                     config->builtin.backend == BuiltinBackend::Nvenc ? "NVENC" :
-                    config->builtin.backend == BuiltinBackend::Amf ? "AMF" : "CPU") + "\r\n");
+                    config->builtin.backend == BuiltinBackend::Amf ? "AMF" :
+                    config->builtin.backend == BuiltinBackend::Vaapi ? "VAAPI" : "CPU") + "\r\n");
                 if (!replacement.create()) { fail("Create replacement pipe failed", lastError()); return false; }
             }
             if (!launch(passthrough)) { fail("Failed to start embedded tsreplace core/pipes", lastError()); return false; }

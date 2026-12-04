@@ -1,11 +1,16 @@
 #include "BuiltinEncoder.h"
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
@@ -13,7 +18,9 @@ extern "C" {
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersrc.h>
 #include <libavfilter/buffersink.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 }
 // Linux distributions provide various FFmpeg versions. The Windows build brings its own.
 #ifndef AV_PROFILE_H264_MAIN
@@ -40,6 +47,7 @@ struct Pipeline {
     AVCodecContext* decoder = nullptr;
     AVCodecContext* encoder = nullptr;
     AVBSFContext* colorTags = nullptr; // Only used with AMF.
+    AVBufferRef* surfaces = nullptr; // Only used with VAAPI: frames in the memory of the GPU.
     AVFilterGraph* graph = nullptr;
     AVFilterContext* source = nullptr;
     AVFilterContext* sink = nullptr;
@@ -60,6 +68,7 @@ struct Pipeline {
         av_frame_free(&frame); av_frame_free(&filtered);
         avfilter_graph_free(&graph);
         avcodec_free_context(&decoder); avcodec_free_context(&encoder);
+        av_buffer_unref(&surfaces);
         av_bsf_free(&colorTags);
         avformat_close_input(&input);
         if (output) { output->pb = nullptr; avformat_free_context(output); }
@@ -168,7 +177,7 @@ struct Pipeline {
 #if LIBAVFILTER_VERSION_MAJOR >= 10 // Earlier versions only take the colors from each frame.
         auto* sourceParams = av_buffersrc_parameters_alloc();
         if (!sourceParams) throw std::bad_alloc();
-        sourceParams->color_space = frame->colorspace;
+        sourceParams->color_space = AVCOL_SPC_UNSPECIFIED; // See receiveDecoded().
         sourceParams->color_range = frame->color_range;
         int parameterResult = av_buffersrc_parameters_set(source, sourceParams);
         av_free(sourceParams);
@@ -176,7 +185,8 @@ struct Pipeline {
 #endif
         verify(avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "output", nullptr, nullptr, graph), "create filter sink");
         // Deinterlace before scaling so that fields are never mixed.
-        const auto chain = "yadif=mode=send_frame:parity=auto:deint=interlaced," + fitFilter() + ",format=pix_fmts=yuv420p";
+        const auto chain = "yadif=mode=send_frame:parity=auto:deint=interlaced," + fitFilter() + ",format=pix_fmts=" +
+            av_get_pix_fmt_name(softwareFormat());
         AVFilterInOut* chainOutputs = avfilter_inout_alloc();
         AVFilterInOut* chainInputs = avfilter_inout_alloc();
         int parseResult = AVERROR(ENOMEM);
@@ -201,7 +211,12 @@ struct Pipeline {
         if (fps.num <= 0 || fps.den <= 0) fps = {30000, 1001};
         // The input waits in the queue while the encoder is chosen, so a fallback here loses no video.
         if (settings.backend == BuiltinBackend::Auto) {
-            for (auto backend : {BuiltinBackend::Nvenc, BuiltinBackend::Amf}) {
+            constexpr BuiltinBackend candidates[] = {BuiltinBackend::Nvenc, BuiltinBackend::Amf,
+#ifdef __linux__
+                BuiltinBackend::Vaapi,
+#endif
+            };
+            for (auto backend : candidates) {
                 const int result = openEncoder(backend, fps);
                 if (result >= 0) break;
                 char text[AV_ERROR_MAX_STRING_SIZE]{};
@@ -247,9 +262,71 @@ struct Pipeline {
         verify(av_bsf_init(colorTags), "open color tag filter");
         verify(avcodec_parameters_copy(parameters, colorTags->par_out), "copy color tag output parameters");
     }
-    static const char* backendName(BuiltinBackend backend) { return backend == BuiltinBackend::Nvenc ? "NVENC" : "AMF"; }
+    static const char* backendName(BuiltinBackend backend) {
+        return backend == BuiltinBackend::Nvenc ? "NVENC" : backend == BuiltinBackend::Amf ? "AMF" : "VAAPI";
+    }
     // Leaves encoder null on failure.
     int openEncoder(BuiltinBackend backend, AVRational fps) {
+        return backend == BuiltinBackend::Vaapi ? openVaapi(fps) : openAndTry(backend, fps);
+    }
+    // A PC can have several GPUs, and a virtual one may offer no encoder at all.
+    int openVaapi(AVRational fps) {
+        std::vector<std::string> devices{settings.vaapiDevice};
+#ifdef __linux__
+        if (settings.vaapiDevice.empty()) {
+            devices.clear();
+            for (int i = 128; i < 136; ++i) {
+                const auto device = "/dev/dri/renderD" + std::to_string(i);
+                if (access(device.c_str(), F_OK) == 0) devices.push_back(device);
+            }
+            if (devices.empty()) log("VAAPI: there is no /dev/dri/renderD* device");
+        }
+#endif
+        int result = AVERROR(ENODEV);
+        for (const auto& device : devices) {
+            result = openSurfaces(device);
+            if (result >= 0) result = openAndTry(BuiltinBackend::Vaapi, fps);
+            if (result >= 0) {
+                log("VAAPI device: " + device);
+                return result;
+            }
+            av_buffer_unref(&surfaces);
+            char text[AV_ERROR_MAX_STRING_SIZE]{};
+            av_strerror(result, text, sizeof(text));
+            log("VAAPI device " + device + ": " + text +
+                (result == AVERROR(EACCES) ? "; the user running EDCB needs access to it, usually through the group render" : ""));
+        }
+        return result;
+    }
+    int openSurfaces(const std::string& device) {
+#ifdef __linux__
+        // FFmpeg reports every failure to open the device as the same unspecific error.
+        if (access(device.c_str(), R_OK | W_OK) != 0) return AVERROR(errno);
+#endif
+        AVBufferRef* gpu = nullptr;
+        int result = av_hwdevice_ctx_create(&gpu, AV_HWDEVICE_TYPE_VAAPI, device.c_str(), nullptr, 0);
+        if (result < 0) return result;
+        surfaces = av_hwframe_ctx_alloc(gpu);
+        av_buffer_unref(&gpu);
+        if (!surfaces) throw std::bad_alloc();
+        auto* context = reinterpret_cast<AVHWFramesContext*>(surfaces->data);
+        context->format = AV_PIX_FMT_VAAPI;
+        context->sw_format = AV_PIX_FMT_NV12;
+        context->width = width; context->height = height;
+        return av_hwframe_ctx_init(surfaces);
+    }
+    AVPixelFormat softwareFormat() const { return surfaces ? AV_PIX_FMT_NV12 : encoder->pix_fmt; }
+    // Takes a frame in softwareFormat(), or null to flush.
+    int sendFrame(const AVFrame* picture) {
+        if (!surfaces || !picture) return avcodec_send_frame(encoder, picture);
+        std::unique_ptr<AVFrame, void (*)(AVFrame*)> surface(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
+        if (!surface) throw std::bad_alloc();
+        int result = av_hwframe_get_buffer(surfaces, surface.get(), 0);
+        if (result >= 0) result = av_hwframe_transfer_data(surface.get(), picture, 0);
+        if (result >= 0) result = av_frame_copy_props(surface.get(), picture);
+        return result < 0 ? result : avcodec_send_frame(encoder, surface.get());
+    }
+    int openAndTry(BuiltinBackend backend, AVRational fps) {
         int result = openContext(backend, fps);
         if (result < 0 || backend == BuiltinBackend::Cpu) return result;
         // A GPU encoder can open and still reject every frame. Find out while a fallback is possible.
@@ -263,15 +340,15 @@ struct Pipeline {
         std::unique_ptr<AVFrame, void (*)(AVFrame*)> gray(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
         std::unique_ptr<AVPacket, void (*)(AVPacket*)> trial(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
         if (!gray || !trial) throw std::bad_alloc();
-        gray->width = width; gray->height = height; gray->format = encoder->pix_fmt;
+        gray->width = width; gray->height = height; gray->format = softwareFormat();
         int result = av_frame_get_buffer(gray.get(), 0);
         if (result < 0) return result;
-        for (int plane = 0; plane < 3; ++plane)
+        for (int plane = 0; plane < 3 && gray->data[plane]; ++plane)
             memset(gray->data[plane], 128, static_cast<size_t>(gray->linesize[plane]) * (plane ? (height + 1) / 2 : height));
         int packets = 0;
         for (int i = 0; i <= frameCount; ++i) {
             gray->pts = av_rescale_q(i, av_inv_q(encoder->framerate), encoder->time_base);
-            result = avcodec_send_frame(encoder, i < frameCount ? gray.get() : nullptr);
+            result = sendFrame(i < frameCount ? gray.get() : nullptr);
             if (result < 0) return result;
             while ((result = avcodec_receive_packet(encoder, trial.get())) >= 0) {
                 const bool usable = trial->size > 0 && (packets > 0 || (trial->flags & AV_PKT_FLAG_KEY));
@@ -285,7 +362,7 @@ struct Pipeline {
     }
     int openContext(BuiltinBackend backend, AVRational fps) {
         const auto* codec = avcodec_find_encoder_by_name(backend == BuiltinBackend::Nvenc ? "h264_nvenc" :
-            backend == BuiltinBackend::Amf ? "h264_amf" : "libopenh264");
+            backend == BuiltinBackend::Amf ? "h264_amf" : backend == BuiltinBackend::Vaapi ? "h264_vaapi" : "libopenh264");
         // Debian and Ubuntu build FFmpeg with x264 instead.
         const bool x264 = !codec && backend == BuiltinBackend::Cpu && (codec = avcodec_find_encoder_by_name("libx264"));
         if (!codec) return AVERROR_ENCODER_NOT_FOUND;
@@ -299,9 +376,9 @@ struct Pipeline {
         encoder->bit_rate = static_cast<int64_t>(settings.bitrateKbps) * 1000;
         encoder->gop_size = settings.gop;
         encoder->max_b_frames = 0;
-        encoder->color_primaries = frame->color_primaries;
-        encoder->color_trc = frame->color_trc;
-        encoder->colorspace = frame->colorspace;
+        if (av_color_primaries_name(frame->color_primaries)) encoder->color_primaries = frame->color_primaries;
+        if (av_color_transfer_name(frame->color_trc)) encoder->color_trc = frame->color_trc;
+        if (av_color_space_name(frame->colorspace)) encoder->colorspace = frame->colorspace;
         encoder->color_range = frame->color_range;
         if (backend != BuiltinBackend::Cpu) {
             encoder->rc_max_rate = encoder->bit_rate * 2;
@@ -324,6 +401,13 @@ struct Pipeline {
             verify(av_opt_set_int(encoder->priv_data, "filler_data", 0, 0), "disable AMF filler data");
             // FFmpeg ignores AVCodecContext::max_b_frames for AMF.
             verify(av_opt_set_int(encoder->priv_data, "bf", 0, 0), "disable AMF B-frames");
+        } else if (backend == BuiltinBackend::Vaapi) {
+            encoder->pix_fmt = AV_PIX_FMT_VAAPI;
+            encoder->hw_frames_ctx = av_buffer_ref(surfaces);
+            if (!encoder->hw_frames_ctx) throw std::bad_alloc();
+            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set VAAPI profile");
+            // Without this, FFmpeg may choose a constant quality that ignores the bit rate.
+            verify(av_opt_set(encoder->priv_data, "rc_mode", "VBR", 0), "set VAAPI rate control");
         } else if (x264) {
             encoder->thread_count = threadCount();
             encoder->rc_max_rate = encoder->bit_rate * 2;
@@ -369,7 +453,7 @@ struct Pipeline {
             verify(result, "receive filtered frame");
             filtered->pts = av_rescale_q(filtered->pts, av_buffersink_get_time_base(sink), encoder->time_base);
             filtered->pict_type = AV_PICTURE_TYPE_NONE;
-            verify(avcodec_send_frame(encoder, filtered), "send encoder frame");
+            verify(sendFrame(filtered), "send encoder frame");
             av_frame_unref(filtered);
             receiveEncoded();
         }
@@ -425,6 +509,9 @@ struct Pipeline {
                 finishFilters();
                 prepareFilters();
             }
+            // The encoder has the colors of the first frame, and no filter converts them. Do not let the
+            // filters refuse the undefined values that damaged headers can contain.
+            frame->colorspace = AVCOL_SPC_UNSPECIFIED;
             verify(av_buffersrc_add_frame_flags(source, frame, AV_BUFFERSRC_FLAG_KEEP_REF), "feed deinterlacer");
             av_frame_unref(frame);
             receiveFiltered();

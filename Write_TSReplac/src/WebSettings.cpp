@@ -4,7 +4,8 @@
 extern const char webSettings[];
 __attribute__((used, section(".embed"))) const char webSettings[] =
 R"json([["setting-59c4d329-ba81-4054-9f4d-d1900653338a","tsreplace 映像圧縮TS出力 PlugIn",0],
-[0,"SET","BuiltinEncoder","内蔵エンコーダ (auto=NVENCが使えなければCPU / nvenc=NVENCのみ / cpu=CPUのみ)","auto"],
+[0,"SET","BuiltinEncoder","内蔵エンコーダ (auto=NVENC・VAAPI・CPUの順に選択 / nvenc=NVIDIAのみ / vaapi=Intel・AMDのみ / cpu=CPUのみ)","auto"],
+[0,"SET","VaapiDevice","VAAPIのデバイス(空欄=自動、例: /dev/dri/renderD128)",""],
 [0,"SET","BuiltinBitrateKbps","映像ビットレート(kbit/s)",4000,100,50000],
 [0,"SET","BuiltinGop","キーフレーム間隔(フレーム数)",60,1,600],
 [0,"SET","BuiltinThreads","スレッド数(0=自動)",0,0,16],

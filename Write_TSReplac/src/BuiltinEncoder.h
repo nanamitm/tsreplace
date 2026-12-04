@@ -3,13 +3,15 @@
 #include <functional>
 #include <string>
 
-enum class BuiltinBackend { Auto, Nvenc, Amf, Cpu }; // Auto tries NVENC, then AMF, then the CPU.
+// Auto tries NVENC, AMF, VAAPI (Linux only) and then the CPU. The settings dialog on Windows uses this order.
+enum class BuiltinBackend { Auto, Nvenc, Amf, Cpu, Vaapi };
 struct BuiltinEncoderSettings {
     BuiltinBackend backend = BuiltinBackend::Auto;
     int bitrateKbps = 4000;
     int gop = 60;
     int threads = 0;
     int service = 0; // positive service ID, negative ordinal, zero = first program
+    std::string vaapiDevice; // Such as /dev/dri/renderD128. Empty = the first one that can encode.
 };
 
 // Read: positive bytes, zero for EOF, negative for cancellation.

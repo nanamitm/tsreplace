@@ -284,7 +284,7 @@ def other_codecs(ffmpeg, host, runtime, mpeg2):
 
 
 def gpu_encoders(ffmpeg, host, runtime, sources):
-    """BuiltinEncoder=auto falls back to the CPU; NVENC and AMF themselves are tested when the PC has them."""
+    """BuiltinEncoder=auto falls back to the CPU; the GPU encoders themselves are tested when the PC has them."""
     def record(name, source, expected=0, **settings):
         configure(runtime, **settings)
         target = runtime / f"backend-{name}.ts"
@@ -296,8 +296,9 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
 
     fallback = "no GPU encoder is available, using the CPU instead"
     backends = {"nvenc": "Encoder: h264_nvenc", "amf": "Encoder: h264_amf"}
+    if not WINDOWS: backends["vaapi"] = "Encoder: h264_vaapi"
     target, log = record("cpu", sources[0], BuiltinEncoder="cpu")
-    assert on_cpu(log) and "NVENC" not in log and "AMF" not in log, log
+    assert on_cpu(log) and not any(name.upper() in log for name in backends), log
     # Asking for one GPU encoder either uses exactly that one or fails the recording.
     available = []
     for name, encoder in backends.items():
@@ -315,25 +316,35 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
     try:
         for source in sources:
             target, log = record(f"fallback-{source.stem}", source, BuiltinEncoder="auto")
-            assert "NVENC is not available" in log, log
-            if "amf" in available: assert backends["amf"] in log and fallback not in log, log
-            else: assert "AMF is not available" in log and fallback in log and on_cpu(log), log
+            for name in backends:
+                if name != "nvenc" and name in available:
+                    assert backends[name] in log and fallback not in log, log
+                    break
+                assert f"{name.upper()} is not available" in log, log
+            else: assert fallback in log and on_cpu(log), log
             validate(ffmpeg, source, target)
         target, log = record("nvenc-required", sources[0], 1, BuiltinEncoder="nvenc")
         assert "ERROR: open NVENC" in log and not on_cpu(log), log
         print("PASS without NVENC: auto uses the next encoder without losing video, nvenc fails the recording", flush=True)
+        if not WINDOWS:
+            missing = runtime / "renderD999"
+            target, log = record("vaapi-missing", sources[0], 1, BuiltinEncoder="vaapi", VaapiDevice=missing)
+            assert f"VAAPI device {missing}: " in log and "ERROR: open VAAPI" in log, log
+            target, log = record("vaapi-fallback", sources[0], BuiltinEncoder="auto", VaapiDevice=missing)
+            assert f"VAAPI device {missing}: " in log and ("amf" in available or on_cpu(log)), log
+            print("PASS VaapiDevice: only the configured device is used", flush=True)
     finally:
         del os.environ["CUDA_VISIBLE_DEVICES"]
     for name, value in (("auto", "auto"), ("default", None)):
         target, log = record(name, sources[0], BuiltinEncoder=value)
         assert backends[available[0]] in log if available else on_cpu(log), log
         validate(ffmpeg, sources[0], target)
-    # GPU encoders cannot encode pictures this small, which must also reach the fallback.
+    # NVENC and AMF cannot encode pictures this small, which must also reach the fallback.
     small = runtime / "small.ts"
     run([ffmpeg, "-v", "error", "-y", "-i", sources[0], "-map", "0:v", "-map", "0:a", "-c:a", "copy", "-vf", "scale=96:32",
          "-c:v", "mpeg2video", "-b:v", "5M", "-mpegts_service_id", "101", "-f", "mpegts", small])
     target, log = record("small", small, BuiltinEncoder="auto")
-    assert fallback in log and on_cpu(log), log
+    assert fallback in log and on_cpu(log) or "vaapi" in available and backends["vaapi"] in log, log
     assert video_pts(ffmpeg, small) == video_pts(ffmpeg, target)
     # Every encoder must describe the colors as the input does, including when it does not describe them.
     for color in ("bt709", "smpte170m", "unknown"):

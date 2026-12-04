@@ -173,7 +173,7 @@ python scripts/test_recording_host.py --plugin <Write_TSReplac.dll> --host <TSRe
 
 ## Linux版
 
-Linux版EDCBの出力プラグインとしても使用できます。NVIDIA GPU（NVENC）での使用を想定し、使えなければCPUで圧縮します。録画処理・設定項目・付随ファイルはWindows版と同じで、この章には違いだけを記載します。AMD・IntelのGPUを使う内蔵エンコードには対応していません。
+Linux版EDCBの出力プラグインとしても使用できます。圧縮にはNVIDIAのGPU（NVENC）か、IntelなどのGPU（VAAPI）を使い、どちらも使えなければCPUを使います。録画処理・設定項目・付随ファイルはWindows版と同じで、この章には違いだけを記載します。
 
 ### ビルドと導入
 
@@ -195,6 +195,15 @@ NVENCにはNVIDIAの公式ドライバー（`libnvidia-encode.so.1`を含むも�
 ffmpeg -f lavfi -i testsrc2=size=1440x1080:rate=30 -t 2 -pix_fmt yuv420p -c:v h264_nvenc -f null -
 ```
 
+IntelのGPU（N100・N150などの内蔵GPUを含む）はVAAPIで使用します。Debianでは`intel-media-va-driver`か`intel-media-va-driver-non-free`が必要です。`h264_vaapi`に対応したドライバーがあればAMDのGPUでも動作する見込みですが、確認していません。EDCBを実行するユーザーから使えることは、次のコマンドで確認できます。
+
+```bash
+ffmpeg -vaapi_device /dev/dri/renderD128 -f lavfi -i testsrc2=size=1440x1080:rate=30 -t 2 -vf format=nv12,hwupload -c:v h264_vaapi -b:v 4M -maxrate 8M -f null -
+```
+
+- `/dev/dri/renderD128`を開くには、通常`render`グループへの所属が必要です（例: `sudo usermod -aG render <ユーザー>`の後、EDCBを再起動）。権限がなければ`.tsreplace.log`に`Permission denied`と記録します。
+- ProxmoxのLXCコンテナーで使う場合は、ホストの`/dev/dri/renderD128`をコンテナーへ渡し（例: `pct set <ID> --dev0 /dev/dri/renderD128,gid=<コンテナー内のrenderのGID>`）、VAAPIのドライバーはコンテナー内に導入します。仮想マシンの場合はGPUのパススルーが必要です。
+
 CPUでの圧縮には、FFmpegにlibx264があればlibx264（UbuntuとDebianはこちら）、OpenH264があればOpenH264を使用します。両方あればOpenH264を優先します。
 
 ### 設定
@@ -209,6 +218,8 @@ BuiltinBitrateKbps=4000
 
 - `HostPath`と`EncoderPath`の相対パスは、INIではなく`Write_TSReplac.so`のあるフォルダーが基準です。`HostPath`の既定は`TSReplacHost`です。
 - `EncoderOptions`と`TsreplaceOptions`の引用符は、シェルと同じ規則（`'…'`、`"…"`、`\`）で解釈します。変数やワイルドカードは展開しません。
+- `BuiltinEncoder`では`vaapi`（VAAPIだけを使用。使えなければ録画は失敗）も指定できます。`auto`はNVENC、AMF、VAAPI、CPUの順に試します。VAAPIもNVENCと同じく圧縮だけを担当し、瞬間的に`BuiltinBitrateKbps`の最大2倍まで使います。
+- `VaapiDevice`は、VAAPIで使うデバイス（例: `/dev/dri/renderD128`）です。空（既定）なら`/dev/dri/renderD128`から順に試し、最初に圧縮できたものを使います。GPUが複数あるPCで固定したい場合に指定してください。
 - `DarkMode`はありません。`BuiltinEncoder=amf`は、AMFを組み込んだFFmpegでなければ録画に失敗します。
 - 環境変数`WRITE_TSREPLAC_INI`で、別のINIを指定できます（動作確認用）。
 
@@ -236,7 +247,7 @@ CTestは実際の`.so`とHostを使い、EDCBと同じ方法での読み込み�
 python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so --host Write_TSReplac/build/linux/TSReplacHost --ffmpeg "$(command -v ffmpeg)"
 ```
 
-WSL2のUbuntu 24.04（FFmpeg 6.1、NVIDIA RTX A4000）で、上記と実放送TSの圧縮を確認しています。チューナーを使ったLinux版EDCBでの録画、systemdのサービスとしての動作、長時間録画は別途確認が必要です。
+WSL2のUbuntu 24.04（FFmpeg 6.1、NVIDIA RTX A4000）と、Debian 13（Proxmox VEのホスト、FFmpeg 7.1、Intel N150のVAAPI）で、上記と実放送TSの圧縮を確認しています。N150では、1440×1080インタレースの放送をVAAPIで実時間の約6.5倍、CPU（libx264）で約1.5倍の速さで圧縮できました。LXCコンテナーや仮想マシンでのVAAPI、チューナーを使ったLinux版EDCBでの録画、systemdのサービスとしての動作、長時間録画は別途確認が必要です。
 
 ## ライセンス
 
