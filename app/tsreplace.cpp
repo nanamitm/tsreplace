@@ -2504,6 +2504,12 @@ RGY_ERR TSReplace::restruct() {
                     if (auto flushErr = flushHeldADTSPES(tailTrimPTS() != TIMESTAMP_INVALID_VALUE); flushErr != RGY_ERR_NONE) {
                         return flushErr;
                     }
+                    // 最後のPAT/PMT/PCRより後に届いた映像の分を出力する
+                    if (!tailTrimReached && outputState == TSROutputState::Output && pat) {
+                        if (auto videoErr = writeReplacedVideo(); (videoErr != RGY_ERR_NONE && videoErr != RGY_ERR_MORE_DATA)) {
+                            return videoErr;
+                        }
+                    }
                 }
                 return err;
             }
