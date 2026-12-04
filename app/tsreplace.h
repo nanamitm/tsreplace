@@ -132,7 +132,8 @@ public:
     TSReplaceVideo(std::shared_ptr<RGYLog> log);
     virtual ~TSReplaceVideo();
     std::vector<int> getAVReaderStreamIndex(AVMediaType type);
-    RGY_ERR initAVReader(const tstring& videofile, RGYQueueBuffer *inputQueue, const tstring& inputFormat, const int vidStreamID);
+    RGY_ERR initAVReader(const tstring& videofile, RGYQueueBuffer *inputQueue, const tstring& inputFormat,
+        const RGYService *service = nullptr);
     std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> getSample();
     RGYTSStreamType getVideoStreamType() const;
 
@@ -195,7 +196,8 @@ protected:
     std::deque<std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> m_packets;
     int64_t m_firstPTSFrame;              //最初のフレームのpts
     int64_t m_lastDTS; // 直前の映像パケットのDTS
-    int64_t m_firstPTSVideoAudioStreams;  //全ストリームの最初のpts
+    int64_t m_firstPTSVideoAudioStreams;  // 対象サービスの映像・音声の最初のPTS
+    std::vector<int> m_timestampPids;     // 元TSの事前解析時だけ使用
     RGYQueueBuffer *m_inputQueue;
 };
 

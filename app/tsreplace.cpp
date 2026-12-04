@@ -503,7 +503,8 @@ RGYTSStreamType TSReplaceVideo::getVideoStreamType() const {
     return RGYTSStreamType::UNKNOWN;
 }
 
-RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *inputQueue, const tstring& inputFormat, const int vidStreamID) {
+RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *inputQueue, const tstring& inputFormat,
+    const RGYService *service) {
     if (!check_avcodec_dll()) {
         AddMessage(RGY_LOG_ERROR, error_mes_avcodec_dll_not_found());
         return RGY_ERR_NULL_PTR;
@@ -600,6 +601,7 @@ RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *i
     }
 
     m_Demux.video.index = videoStreams.front();
+    const int vidStreamID = service ? service->vid.stream.pid : 0;
     if (vidStreamID) {
         const auto streamIndexFound = std::find_if(videoStreams.begin(), videoStreams.end(), [formatCtx = m_Demux.format.formatCtx.get(), nSearchId = vidStreamID](int nStreamIndex) {
             return (formatCtx->streams[nStreamIndex]->id == nSearchId);
@@ -611,6 +613,11 @@ RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *i
         m_Demux.video.index = *streamIndexFound;
     }
     m_Demux.video.stream = m_Demux.format.formatCtx->streams[m_Demux.video.index];
+    if (service) {
+        for (const auto& stream : service->pidList) {
+            m_timestampPids.push_back(stream.pid);
+        }
+    }
     const auto pixFmtName = av_get_pix_fmt_name((AVPixelFormat)m_Demux.video.stream->codecpar->format); // 不明ならnullptr
     AddMessage(RGY_LOG_INFO, _T("Opened video stream #%d (ID %d (0x%x)), %s, %dx%d (%s), stream time_base %d/%d.\n"),
         m_Demux.video.stream->index, m_Demux.video.stream->id, m_Demux.video.stream->id,
@@ -853,11 +860,13 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        const auto stream_media_type = m_Demux.format.formatCtx->streams[pkt->stream_index]->codecpar->codec_type;
+        const auto stream = m_Demux.format.formatCtx->streams[pkt->stream_index];
+        const auto stream_media_type = stream->codecpar->codec_type;
         if (m_firstPTSVideoAudioStreams == TIMESTAMP_INVALID_VALUE
             && pkt->pts != AV_NOPTS_VALUE
-            && (stream_media_type == AVMEDIA_TYPE_VIDEO || stream_media_type == AVMEDIA_TYPE_AUDIO)) {
-            m_firstPTSVideoAudioStreams = pkt->pts;
+            && (stream_media_type == AVMEDIA_TYPE_VIDEO || stream_media_type == AVMEDIA_TYPE_AUDIO)
+            && (m_timestampPids.empty() || std::find(m_timestampPids.begin(), m_timestampPids.end(), stream->id) != m_timestampPids.end())) {
+            m_firstPTSVideoAudioStreams = av_rescale_q(pkt->pts, stream->time_base, m_Demux.video.stream->time_base);
         }
         if (pkt->stream_index == m_Demux.video.index) {
             if (m_firstPTSFrame == TIMESTAMP_INVALID_VALUE) {
@@ -1502,7 +1511,7 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     m_replaceFileFormat = prms.replacefileformat;
     if (prms.replacefile.length() > 0) {
         m_videoReplace = std::make_unique<TSReplaceVideo>(log);
-        if (auto sts = m_videoReplace->initAVReader(prms.replacefile, nullptr, prms.replacefileformat, 0); sts != RGY_ERR_NONE) {
+        if (auto sts = m_videoReplace->initAVReader(prms.replacefile, nullptr, prms.replacefileformat); sts != RGY_ERR_NONE) {
             return sts;
         }
 
@@ -2534,7 +2543,7 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     // 映像の先頭の時刻を検出
     AddMessage(RGY_LOG_DEBUG, _T("Start input ts preanalysis.\n"));
     auto originalTS = std::make_unique<TSReplaceVideo>(m_log);
-    auto sts = originalTS->initAVReader(_T(""), m_queueInputPreAnalysis.get(), _T("mpegts"), m_vidPIDReplace);
+    auto sts = originalTS->initAVReader(_T(""), m_queueInputPreAnalysis.get(), _T("mpegts"), service);
     if (sts != RGY_ERR_NONE) {
         return sts;
     }
@@ -2764,7 +2773,7 @@ RGY_ERR TSReplace::initEncoder() {
 
     AddMessage(RGY_LOG_DEBUG, _T("Create demuxer to demux data from encoder.\n"));
     m_videoReplace = std::make_unique<TSReplaceVideo>(m_log);
-    if (auto sts = m_videoReplace->initAVReader(_T(""), m_encQueueOut.get(), m_replaceFileFormat, 0); sts != RGY_ERR_NONE) {
+    if (auto sts = m_videoReplace->initAVReader(_T(""), m_encQueueOut.get(), m_replaceFileFormat); sts != RGY_ERR_NONE) {
         return sts;
     }
     const auto streamID = m_videoReplace->getVideoStreamType();
