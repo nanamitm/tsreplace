@@ -112,7 +112,7 @@ class Tester:
                 last, count = pcr, count + 1
         return result
 
-    def with_text_pes(self, insertion_clock, caption_pts, marker, *, first_payload=184, dts=None):
+    def with_text_pes(self, insertion_clock, caption_pts, marker, *, first_payload=184, dts=None, audio=True):
         """指定したPCRまで待ち、字幕と文字スーパーのPESを挿入する。"""
         packets = [packet for number in (CAPTION, CAPTION + 1)
                    for packet in make_pes(number, 0xbd, caption_pts, marker, 0, first_payload, dts)[0]]
@@ -122,10 +122,15 @@ class Tester:
         """PMTに字幕と文字スーパーを加え、指定したPCRに達したところでパケットを挿入する。"""
         superimpose = CAPTION + 1
         result, tables, inserted = [], 0, False
+        streams = [(2, VIDEO, b"")]
+        if audio:
+            streams.append((15, AUDIO, b""))
+        streams.extend([(6, CAPTION, b"\x52\x01\x30"), (6, superimpose, b"\x52\x01\x38")])
         for packet in self.source:
+            if not audio and pid(packet) == AUDIO:
+                continue
             if pid(packet) == PMT:
-                packet = pmt_packet(tables, 0, VIDEO, [(2, VIDEO, b""), (15, AUDIO, b""),
-                                                       (6, CAPTION, b"\x52\x01\x30"), (6, superimpose, b"\x52\x01\x38")])
+                packet = pmt_packet(tables, 0, VIDEO, streams)
                 tables += 1
             result.append(packet)
             pcr = read_pcr(packet)
@@ -333,6 +338,55 @@ class Tester:
             source = self.with_text_pes(self.video[head] + 45000, self.video[head] - 3000, b"before trim", first_payload=prefix)
             output, _ = self.check(("text with PTS before head", prefix), source, (), head=head)
             assert not pes_list(output, CAPTION) and not pes_list(output, CAPTION + 1)
+
+    def test_text_delayed_past_audio_drain(self):
+        tail = 200
+        boundary = self.video[tail]
+        for audio in (True, False):
+            source = self.with_text_pes(boundary + 90000, boundary - 900, b"late text", audio=audio)
+            result = self.execute(source, tail=tail)
+            assert result.returncode == 0, result.stdout[-400:].decode(errors="replace")
+            output = split(self.output.read_bytes())
+            assert len(pes_list(output, VIDEO)) == tail
+            for number in (CAPTION, CAPTION + 1):
+                assert pes_list(output, number) == [(boundary - 900, b"late text")]
+
+    def test_tail_with_restarted_clock(self):
+        """末尾トリムの後ろで別の録画が続いても(PCRとPTSが巻き戻っても)、後ろの字幕を出力しない。"""
+        captions = self.with_captions()
+        tail = 200
+        output, _ = self.check("restarted clock", captions + captions, (), None, tail)
+        expected = [pes for pes in pes_list(captions, CAPTION) if pes[0] < self.video[tail]]
+        assert pes_list(output, CAPTION) == expected, ("末尾の字幕", len(pes_list(output, CAPTION)), len(expected))
+
+    def test_tail_stops_without_eof(self):
+        """字幕があっても、末尾トリムの後は入力の終端を待たずに終える。"""
+        tail = 30
+        # 事前解析が入力の終端を待たずに済むよう、時刻をずらしてつなげた長い入力にする
+        captions = self.with_captions()
+        clocks = [read_pcr(packet) for packet in captions if read_pcr(packet) is not None]
+        span = clocks[-1] - clocks[0] + 3003
+        source = [packet for index in range(4) for packet in shift(captions, index * span)]
+        assert self.execute(source, tail=tail).returncode == 0
+        expected = self.output.read_bytes()
+        replacement = self.root / f"replacement_head_None_tail_{tail}.mp4"
+        command = [str(a) for a in (self.exe, "-i", "-", "-r", replacement, "-o", self.output, "--cut-list", self.root / "cut.txt")]
+        self.output.unlink()
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            try:
+                process.stdin.write(b"".join(source))
+                process.stdin.flush()
+            except BrokenPipeError:
+                pass  # 末尾トリムの後で読み込みを終えた
+            assert process.wait(60) == 0, "終了コード"
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise AssertionError("入力が閉じられるまで終了しません") from None
+        finally:
+            process.stdin.close()
+            process.wait()
+        assert self.output.read_bytes() == expected, "ファイル入力と出力が異なります"
 
     def test_captions_before_tail(self):
         source = self.with_captions()

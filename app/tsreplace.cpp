@@ -2031,6 +2031,7 @@ RGY_ERR TSReplace::writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result,
     }
 
     const auto pes = RGYTSDemuxer::parsePESHeader(prefix.data(), prefix.size());
+    state.lastPESWithoutPTS = pes.pts == TIMESTAMP_INVALID_VALUE;
     if (!start && pes.pts != TIMESTAMP_INVALID_VALUE && m_sourceClock.update(pid, pes.pts, TIMESTAMP_INVALID_VALUE)) {
         pts = pes.pts;
     }
@@ -2993,6 +2994,11 @@ RGY_ERR TSReplace::restruct() {
     bool replaceDelayOutputAudioStarted = false; // m_replaceDelay > 0の場合に、音声出力を開始したかどうかのフラグ
     bool tailTrimReached = false;
     std::vector<uint16_t> tailAudioPIDs;
+    std::vector<uint16_t> tailTextPIDs;
+    // 末尾トリム位置に達した後、遅れて届くPESを待つPCRの範囲
+    constexpr int64_t TAIL_DRAIN_LIMIT = 10 * TS_TIMEBASE;
+    constexpr int64_t TAIL_DRAIN_BACKWARD = TS_TIMEBASE;
+    int64_t tailDrainPCR = TIMESTAMP_INVALID_VALUE;
 
     //本解析
     for (;;) {
@@ -3036,11 +3042,33 @@ RGY_ERR TSReplace::restruct() {
             if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE) {
                 return err;
             }
-            // 多重化順序による遅れを考慮し、各音声PIDの境界PESまで読み進める。
-            // PMTにだけ存在する音声PIDやPTSのない音声は、入力EOFまで待つ。
-            if (tailTrimReached && std::all_of(tailAudioPIDs.begin(), tailAudioPIDs.end(),
-                [this](uint16_t pid) { return m_pidCutState[pid].tailTrimReached; })) {
-                return RGY_ERR_NONE;
+            if (tailTrimReached) {
+                // 各音声PIDの境界PESと、遅れて届くことがあるPTS付きの字幕・文字スーパーを待つ。
+                // 待つのは、末尾トリム位置に達してからPCRが TAIL_DRAIN_LIMIT 進むまでに限る。
+                // PCRが巻き戻った場合は別の時間軸の入力なので、その時点で打ち切る。
+                const auto audioDone = std::all_of(tailAudioPIDs.begin(), tailAudioPIDs.end(),
+                    [this](uint16_t pid) { return m_pidCutState[pid].tailTrimReached; });
+                const auto textDone = std::all_of(tailTextPIDs.begin(), tailTextPIDs.end(),
+                    [this](uint16_t pid) { return m_pidCutState[pid].lastPESWithoutPTS; });
+                bool drainEnded = false;
+                if (const auto pcr = m_sourceClock.pcr(); pcr != TIMESTAMP_INVALID_VALUE) {
+                    if (tailDrainPCR == TIMESTAMP_INVALID_VALUE) {
+                        tailDrainPCR = pcr;
+                    }
+                    const auto elapsed = diffTimestampTsAMinusB(pcr, tailDrainPCR);
+                    drainEnded = elapsed < -TAIL_DRAIN_BACKWARD || elapsed >= TAIL_DRAIN_LIMIT;
+                }
+                if ((audioDone && textDone) || drainEnded) {
+                    if (!(audioDone && textDone)) {
+                        AddMessage(RGY_LOG_DEBUG, _T("Stopped waiting for PES after the tail trim at PCR %11lld.\n"),
+                            (long long)m_sourceClock.pcr());
+                    }
+                    if (auto err = flushHeldADTSPES(true); err != RGY_ERR_NONE) {
+                        return err;
+                    }
+                    discardPendingPESHeaders();
+                    return RGY_ERR_NONE;
+                }
             }
             if (!tailTrimReached && outputState == TSROutputState::Output && pat) {
                 if (tspkt->header.PID == 0x00) { //PAT
@@ -3077,7 +3105,11 @@ RGY_ERR TSReplace::restruct() {
                 AddMessage(RGY_LOG_DEBUG, _T("Reached tail trim %11lld; draining audio and caption PES.\n"),
                     (long long)tailTrimPTS());
                 tailTrimReached = true;
+                tailDrainPCR = m_sourceClock.pcr();
                 if (const auto targetService = m_demuxer->service(); targetService != nullptr) {
+                    for (const auto pid : { targetService->cap.stream.pid, targetService->pidSuperimpose }) {
+                        if (pid > 0) tailTextPIDs.push_back((uint16_t)pid);
+                    }
                     for (const auto& stream : targetService->pidList) {
                         if (stream.isAudio()) tailAudioPIDs.push_back((uint16_t)stream.pid);
                     }

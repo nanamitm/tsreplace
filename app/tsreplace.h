@@ -246,6 +246,7 @@ struct TSRPidCutState {
     int64_t heldSourceClock = TIMESTAMP_INVALID_VALUE;
     TSRADTSParser adtsParser;
     bool keepFrame = false; // 最後に始まったフレームを出力するか。
+    bool lastPESWithoutPTS = false; // 直前のPESにPTSがなかったか。PTSのない文字スーパーは末尾トリム後に待たない。
 };
 
 class TSReplace {

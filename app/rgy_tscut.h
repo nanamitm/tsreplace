@@ -119,6 +119,8 @@ public:
     // ptsを採用できる場合にtrueを返す
     bool update(uint16_t pid, int64_t pts, int64_t pcr);
     int64_t timestamp() const { return m_timestamp; }
+    // 採用したPCR (PTSは含まない)
+    int64_t pcr() const { return m_pcr; }
 
 private:
     int64_t m_timestamp = TIMESTAMP_INVALID_VALUE;
