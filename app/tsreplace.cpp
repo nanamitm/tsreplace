@@ -116,12 +116,12 @@ static int64_t funcSeek(void *opaque, int64_t offset, int whence) {
 }
 
 AVDemuxFormat::AVDemuxFormat() :
-    formatCtx(std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)>(nullptr, avformat_free_context)),
+    formatCtx(nullptr, RGYAVDeleter<AVFormatContext>(avformat_close_input)),
     analyzeSec(0.0),
     isPipe(false),
     lowLatency(false),
     formatOptions(nullptr),
-    inputBuffer() {
+    inputIO(nullptr) {
 
 }
 
@@ -131,6 +131,11 @@ AVDemuxFormat::~AVDemuxFormat() {
 
 void AVDemuxFormat::close() {
     formatCtx.reset();
+    if (inputIO) {
+        // FFmpeg can replace the original buffer during probing.
+        av_freep(&inputIO->buffer);
+        avio_context_free(&inputIO);
+    }
     if (formatOptions) {
         av_dict_free(&formatOptions);
         formatOptions = nullptr;
@@ -169,10 +174,7 @@ void AVDemuxVideo::close() {
 
     codecCtxDecode.reset();
     bsfcCtx.reset();
-    if (firstPkt) {
-        av_packet_unref(firstPkt);
-        firstPkt = nullptr;
-    }
+    av_packet_free(&firstPkt);
     if (extradata) {
         av_free(extradata);
         extradata = nullptr;
@@ -552,21 +554,34 @@ RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *i
     }
     //ファイルのオープン
     int ret = 0;
-    AVFormatContext *format_ctx = avformat_alloc_context();
+    auto unopened = std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)>(
+        avformat_alloc_context(), avformat_free_context);
+    if (!unopened) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate input format context.\n"));
+        return RGY_ERR_NULL_PTR;
+    }
     if (m_inputQueue) {
-        int bufferSize = 128 * 1024;
-        m_Demux.format.inputBuffer = (uint8_t *)av_malloc(bufferSize);
-        if (NULL == (format_ctx->pb = avio_alloc_context((unsigned char *)m_Demux.format.inputBuffer, bufferSize, 0, this, &funcReadPacket, nullptr, nullptr))) {
+        constexpr int bufferSize = 128 * 1024;
+        auto inputBuffer = static_cast<uint8_t *>(av_malloc(bufferSize));
+        if (!inputBuffer) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate input buffer.\n"));
+            return RGY_ERR_NULL_PTR;
+        }
+        m_Demux.format.inputIO = avio_alloc_context(inputBuffer, bufferSize, 0, this, &funcReadPacket, nullptr, nullptr);
+        if (!m_Demux.format.inputIO) {
+            av_free(inputBuffer);
             AddMessage(RGY_LOG_ERROR, _T("failed to alloc avio context.\n"));
             return RGY_ERR_NULL_PTR;
         }
+        unopened->pb = m_Demux.format.inputIO;
     }
+    // avformat_open_input frees the format context on failure. Custom AVIO stays ours.
+    auto format_ctx = unopened.release();
     if ((ret = avformat_open_input(&format_ctx, m_inputQueue ? nullptr : filename_char.c_str(), inFormat, &m_Demux.format.formatOptions)) != 0) {
         AddMessage(RGY_LOG_ERROR, _T("error opening file \"%s\": %s\n"), char_to_tstring(filename_char, CP_UTF8).c_str(), qsv_av_err2str(ret).c_str());
-        avformat_free_context(format_ctx);
         return RGY_ERR_FILE_OPEN; // Couldn't open file
     }
-    m_Demux.format.formatCtx = std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)>(format_ctx, avformat_free_context); format_ctx = nullptr;
+    m_Demux.format.formatCtx.reset(format_ctx);
     if (m_inputQueue) {
         AddMessage(RGY_LOG_DEBUG, _T("opened encode queue.\n"));
     } else {
@@ -1245,9 +1260,6 @@ RGY_ERR TSReplace::close() {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread for encoder stderr.\n"));
         m_encThreadErr.join();
     }
-    AddMessage(RGY_LOG_DEBUG, _T("Close encoder output queue.\n"));
-    m_encQueueOut.reset();
-
     if (m_threadSendEncoder) {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread to send data to encoder.\n"));
         if (m_threadSendEncoder->joinable()) {
@@ -1256,6 +1268,8 @@ RGY_ERR TSReplace::close() {
         m_threadSendEncoder.reset();
     }
     m_videoReplace.reset();
+    AddMessage(RGY_LOG_DEBUG, _T("Close encoder output queue.\n"));
+    m_encQueueOut.reset();
     if (m_threadInputTS) {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread to read input.\n"));
         if (m_threadInputTS->joinable()) {
@@ -2560,9 +2574,9 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     m_startTimestampSrc = (headTrimPTS() != TIMESTAMP_INVALID_VALUE)
         ? headTrimPTS()
         : addTimestampOffset(m_vidFirstPacketPTS, m_replaceDelay);
-    // 読み込み側に解析の終了を通知
-    m_preAnalysisFin = true;
+    // 入力キューの破棄を通知する前にリーダーを閉じる。
     originalTS.reset();
+    m_preAnalysisFin = true;
 
     AddMessage(RGY_LOG_INFO, _T("%s First packet PTS: %11lld [%+7.1f ms] [%+7.1f ms]\n"),
         (m_startPoint == TSRReplaceStartPoint::FirstPacket) ? _T("*") : _T(" "),

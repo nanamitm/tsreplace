@@ -73,13 +73,13 @@ enum class RGYHEVCBsf {
 };
 
 struct AVDemuxFormat {
-    std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)> formatCtx; //動画ファイルのformatContext
+    std::unique_ptr<AVFormatContext, RGYAVDeleter<AVFormatContext>> formatCtx; // 開いた入力
     double                    analyzeSec;            //動画ファイルを先頭から分析する時間
     bool                      isPipe;                //入力がパイプ
     bool                      lowLatency;            //低遅延モード
     AVDictionary             *formatOptions;         //avformat_open_inputに渡すオプション
 
-    uint8_t                  *inputBuffer;           //入力バッファ
+    AVIOContext              *inputIO;               // キュー入力専用。AVFormatContextは所有しない
 
     AVDemuxFormat();
     ~AVDemuxFormat();
