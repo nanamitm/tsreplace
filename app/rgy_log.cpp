@@ -37,6 +37,9 @@
 #include "gpu_info.h"
 #include "rgy_filesystem.h"
 #include "rgy_env.h"
+#if !(defined(_WIN32) || defined(_WIN64))
+#include <unistd.h>
+#endif
 
 int rgy_print_stderr(int log_level, const TCHAR *mes, void *handle_, bool disableColor) {
     int ret = 0;
@@ -75,6 +78,11 @@ int rgy_print_stderr(int log_level, const TCHAR *mes, void *handle_, bool disabl
             "\x1b[33m", //黄色
             "\x1b[31m", //赤
         };
+        if (!isatty(fileno(stderr))) { // ファイルやパイプへの出力には色を付けない
+            ret = _ftprintf(stderr, "%s", mes);
+            fflush(stderr);
+            return ret;
+        }
         ret = _ftprintf(stderr, "%s%s%s", LOG_COLOR[clamp(log_level, RGY_LOG_TRACE, RGY_LOG_ERROR) - RGY_LOG_TRACE], mes, LOG_COLOR[RGY_LOG_INFO - RGY_LOG_TRACE]);
 #endif //#if defined(_WIN32) || defined(_WIN64)
     }
