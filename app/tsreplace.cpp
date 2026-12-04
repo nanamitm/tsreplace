@@ -2706,7 +2706,7 @@ RGY_ERR TSReplace::restruct() {
                         if (pid > 0) tailAudioPIDs.push_back((uint16_t)pid);
                     }
                 }
-                m_vidDTSOutMax = mapToOutput(tailTrimPTS());
+                m_vidDTSOut = mapToOutput(tailTrimPTS());
                 if (auto err = writeReplacedVideo(); (err != RGY_ERR_NONE && err != RGY_ERR_MORE_DATA)) {
                     return err;
                 }
