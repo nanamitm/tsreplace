@@ -3088,11 +3088,11 @@ int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYP
                     loglevel.set((RGYLogLevel)value, type_ret->first);
                     continue;
                 } else {
-                    _ftprintf(stderr, _T("Unknown paramter for --log-level: %s"), param_arg.c_str());
+                    _ftprintf(stderr, _T("Unknown parameter for --log-level: %s\n"), param_arg.c_str());
                     return 1;
                 }
             } else {
-                _ftprintf(stderr, _T("Unknown paramter for --log-level: %s=%s"), param_arg.c_str(), param_val.c_str());
+                _ftprintf(stderr, _T("Unknown parameter for --log-level: %s=%s\n"), param_arg.c_str(), param_val.c_str());
                 return 1;
             }
         } else {
@@ -3101,7 +3101,7 @@ int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYP
                 loglevel.set((RGYLogLevel)value, RGY_LOGT_ALL);
                 continue;
             } else {
-                _ftprintf(stderr, _T("Unknown value for --log-level: %s"), param.c_str());
+                _ftprintf(stderr, _T("Unknown value for --log-level: %s\n"), param.c_str());
                 return 1;
             }
         }
@@ -3373,8 +3373,10 @@ int _tmain(const int argc, const TCHAR **argv) {
             break;
         }
         if (tstring(argv[iarg]) == _T("--log-level")) {
-            parse_log_level_param(argv[iarg], argv[iarg + 1], loglevel);
-            break;
+            if (parse_log_level_param(argv[iarg], argv[iarg + 1], loglevel) != 0) {
+                return 1;
+            }
+            iarg++;
         }
     }
 
