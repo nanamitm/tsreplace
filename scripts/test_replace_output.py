@@ -78,17 +78,73 @@ def shift(source, offset):
     return result
 
 
-def pmt_packet(counter, version, pcr_pid, streams):
-    body = bytes([0xe0 | pcr_pid >> 8, pcr_pid & 255, 0xf0, 0])
-    for stream_type, stream_pid, info in streams:
-        body += bytes([stream_type, 0xe0 | stream_pid >> 8, stream_pid & 255, 0xf0, len(info)]) + info
-    section = bytes([2, 0xb0, len(body) + 9, 0, 101, 0xc1 | version << 1, 0, 0]) + body
+def psi_crc(data):
     crc = 0xffffffff
-    for value in section:
+    for value in data:
         crc ^= value << 24
         for _ in range(8):
             crc = (crc << 1 ^ (0x04c11db7 if crc & 0x80000000 else 0)) & 0xffffffff
-    return (bytes([0x47, 0x40 | PMT >> 8, PMT & 255, 0x10 | counter & 15, 0]) + section + crc.to_bytes(4, "big")).ljust(188, b"\xff")
+    return crc
+
+
+def psi_section(table, program, version, body):
+    length = len(body) + 9
+    section = bytes([table, 0xb0 | length >> 8, length & 255]) + program.to_bytes(2, "big")
+    section += bytes([0xc1 | version << 1, 0, 0]) + body
+    return section + psi_crc(section).to_bytes(4, "big")
+
+
+def psi_packets(number, counter, section):
+    data = b"\x00" + section
+    packets = []
+    for offset in range(0, len(data), 184):
+        start = 0x40 if offset == 0 else 0
+        header = bytes([0x47, start | number >> 8, number & 255, 0x10 | counter & 15])
+        packets.append((header + data[offset:offset + 184]).ljust(188, b"\xff"))
+        counter += 1
+    return packets
+
+
+def psi_sections(packets, number):
+    pending = bytearray()
+    for packet in packets:
+        if pid(packet) != number or not packet[3] & 0x10:
+            continue
+        offset = payload_offset(packet)
+        if packet[1] & 0x40:
+            assert not pending
+            offset += 1 + packet[offset]
+        elif not pending:
+            continue
+        pending.extend(packet[offset:])
+        if len(pending) < 3:
+            continue
+        length = 3 + ((pending[1] & 15) << 8) + pending[2]
+        if len(pending) >= length:
+            section = bytes(pending[:length])
+            assert psi_crc(section) == 0
+            yield section
+            pending.clear()
+    assert not pending
+
+
+def pat_section(version, programs):
+    body = b"".join(program.to_bytes(2, "big") + (0xe000 | pmt_pid).to_bytes(2, "big")
+                    for program, pmt_pid in programs)
+    return psi_section(0, 1, version, body)
+
+
+def pmt_section(version, pcr_pid, streams, program=101, program_info=b""):
+    body = (0xe000 | pcr_pid).to_bytes(2, "big")
+    body += (0xf000 | len(program_info)).to_bytes(2, "big") + program_info
+    for stream_type, stream_pid, info in streams:
+        body += bytes([stream_type]) + (0xe000 | stream_pid).to_bytes(2, "big")
+        body += (0xf000 | len(info)).to_bytes(2, "big") + info
+    return psi_section(2, program, version, body)
+
+
+def pmt_packet(counter, version, pcr_pid, streams):
+    return psi_packets(PMT, counter, pmt_section(version, pcr_pid, streams))[0]
 
 
 class Output:
@@ -170,6 +226,88 @@ class Tester:
                 assert sorted(v for values in output.pcr.values() for v in values) == expected, (hex(first), hex(second))
                 assert [p[4:] for p in output.packets if pid(p) == AUDIO and p[3] & 0x10] == audio, (hex(first), hex(second))
                 assert len(output.video()) == self.frames
+
+    def test_shared_pmt_pid(self):
+        source, counter = [], 0
+        other = pmt_section(7, 0x201, [(2, 0x201, b"")], program=102)
+        for packet in self.source:
+            if pid(packet) == 0:
+                source += psi_packets(0, packet[3] & 15, pat_section(0, [(101, PMT), (102, PMT)]))
+            elif pid(packet) == PMT:
+                selected = pmt_section(0, VIDEO, [(2, VIDEO, b""), (15, AUDIO, b"")])
+                # PMTs for both programs can be packed into one TS packet.
+                source += psi_packets(PMT, counter, selected + other)
+                counter += 1
+            else:
+                source.append(packet)
+        for flags in ((), ("--preserve-other-services",)):
+            output = self.replace(source, *flags)
+            sections = list(psi_sections(output.packets, PMT))
+            selected = [s for s in sections if s[3:5] == b"\x00\x65"]
+            preserved = [s for s in sections if s[3:5] == b"\x00\x66"]
+            assert selected and all(s[12] == 0x1b for s in selected)
+            assert preserved == ([other] * len(selected) if flags else [])
+
+    def test_fragmented_pmt_update(self):
+        source, counter, updated = [], 0, False
+        for index, packet in enumerate(self.source):
+            if pid(packet) != PMT:
+                source.append(packet)
+                continue
+            late = index >= len(self.source) // 2
+            if late and updated:
+                continue
+            info = bytes([0x80, 200]) + bytes([int(late)]) * 200
+            section = pmt_section(int(late), VIDEO, [(2, VIDEO, b""), (15, AUDIO, b"")], program_info=info)
+            packets = psi_packets(PMT, counter, section)
+            assert len(packets) == 2
+            source += packets
+            counter += len(packets)
+            updated = late
+        sections = list(psi_sections(self.replace(source).packets, PMT))
+        assert sections and {s[5] >> 1 & 31 for s in sections} == {0, 1}
+        assert sections[-1][14:214] == bytes([1]) * 200
+
+    def test_service_added_after_start(self):
+        source, late, announced = [], False, False
+        for index, packet in enumerate(self.source):
+            if pid(packet) == 0:
+                late = index >= len(self.source) // 2
+                programs = [(101, PMT), (102, PMT + 1)] if late else [(101, PMT)]
+                packet = psi_packets(0, packet[3] & 15, pat_section(int(late), programs))[0]
+            elif late and pid(packet) == PMT:
+                other = pmt_section(0, 0x201, [(2, 0x201, b"")], program=102)
+                source += psi_packets(PMT + 1, packet[3] & 15, other)
+                announced = True
+            elif announced and pid(packet) == VIDEO:
+                source.append(bytes([packet[0], (packet[1] & 0xe0) | 2, 1]) + packet[3:])
+            source.append(packet)
+        for flags in ((), ("--preserve-other-services",)):
+            output = self.replace(source, *flags)
+            pats = list(psi_sections(output.packets, 0))
+            assert pats and max(len(s) for s in pats) == (20 if flags else 16)
+            assert any(pid(p) == PMT + 1 for p in output.packets) == bool(flags)
+            assert any(pid(p) == 0x201 for p in output.packets) == bool(flags)
+
+    def test_pmt_version_on_pcr_pid_collision(self):
+        source, collision = [], False
+        for index, packet in enumerate(self.source):
+            if pid(packet) == 0:
+                packet = psi_packets(0, packet[3] & 15, pat_section(0, [(101, PMT), (102, PMT + 1)]))[0]
+            elif pid(packet) == PMT:
+                packet = pmt_packet(packet[3] & 15, 31, VIDEO, [(2, VIDEO, b""), (15, AUDIO, b"")])
+                if not collision and index >= len(self.source) // 2:
+                    other = pmt_section(0, 0x201, [(2, 0x201, b""), (15, PCR, b"")], program=102)
+                    source += psi_packets(PMT + 1, 0, other)
+                    collision = True
+                if collision:
+                    continue  # No fresh target PMT announces the PCR PID reassignment.
+            source.append(packet)
+        output = self.replace(source, "--preserve-other-services")
+        sections = list(psi_sections(output.packets, PMT))
+        versions_and_pids = {(s[5] >> 1 & 31, (s[8] & 31) << 8 | s[9]) for s in sections}
+        assert versions_and_pids == {(31, PCR), (0, PCR - 1)}
+        assert output.pcr[PCR] and output.pcr[PCR - 1]
 
     def test_header_length(self):
         """パラメータセットの長さを変え、1パケットに収まらない場合や、ちょうど埋まる場合を確認する。"""

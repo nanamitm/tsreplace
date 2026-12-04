@@ -1179,10 +1179,10 @@ TSReplace::TSReplace() :
     m_vidFirstTimestampOut(TIMESTAMP_INVALID_VALUE),
     m_vidFirstPacketPTS(TIMESTAMP_INVALID_VALUE),
     m_lastPat(),
-    m_lastPmt(),
+    m_lastPmts(),
     m_videoReplace(),
     m_patCounter(0),
-    m_pmtCounter(0),
+    m_pmtOutputs(),
     m_vidCounter(0),
     m_ptswrapOffset(0),
     m_addAud(true),
@@ -2118,43 +2118,31 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
     pkt.packet.push_back(0x10 | m_patCounter);
     pkt.packet.insert(pkt.packet.end(), buf.begin(), buf.end());
     pkt.packet.resize((pkt.packet.size() / 188 + 1) * 188, 0xff);
-    writePacket(&pkt);
-    return RGY_ERR_NONE;
+    return writePacket(&pkt);
 }
 
-RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
-    // 参考: https://txqz.net/memo/2012-0916-1729.html
-    const auto psi = result.psi.get();
-    if (!psi || psi->section_length < 9) {
-        return RGY_ERR_INVALID_BINARY;
-    }
-    const uint8_t *const table = psi->data;
-    int programInfoLength = ((table[10] & 0x03) << 8) | table[11];
-    int pos = 3 + 9 + programInfoLength;
-    if (psi->section_length < pos) {
-        return RGY_ERR_INVALID_BINARY;
-    }
+RGY_ERR TSReplace::writeReplacedPMT(const RGYTS_PSI& psi, int pid) {
+    const uint8_t *const table = psi.data;
+    const int tableLen = 3 + psi.section_length - 4;
+    const int programInfoLength = ((table[10] & 0x0f) << 8) | table[11];
+    int pos = 12 + programInfoLength;
+    if (pos > tableLen) return RGY_ERR_INVALID_BINARY;
 
-    //const uint8_t video_encode_format = getvideoDecCtrlEncodeFormat(m_videoReplace->getVidCodecPar()->height);
-
-    // 置換対象の映像のPID。入力がMPEG-2でなくても、置換後のコーデックをPMTに反映する必要がある
     const auto targetService = m_demuxer->service();
     const int vidPID = m_passthroughVideo ? 0 : (targetService ? targetService->vid.stream.pid : m_vidPIDReplace);
 
     // Create PMT
-    std::vector<uint8_t> buf(1, 0);
-    buf.insert(buf.end(), table + 0, table + pos); // descriptor まで
+    std::vector<uint8_t> buf(table, table + pos); // descriptor まで
     // PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成するためPCRのPIDを書き換える
     if (m_pcrPIDReplace > 0) {
-        buf[1+ 8] = (uint8_t)((m_pcrPIDReplace & 0x1fff) >> 8) | (buf[1 + 8] & 0xE0); // PIDの上書き
-        buf[1+ 9] = (uint8_t) (m_pcrPIDReplace & 0x00ff);                             // PIDの上書き
+        buf[8] = (uint8_t)((m_pcrPIDReplace & 0x1fff) >> 8) | (buf[8] & 0xe0);
+        buf[9] = (uint8_t)(m_pcrPIDReplace & 0xff);
     }
 
-    const int tableLen = 3 + psi->section_length - 4/*CRC32*/;
     while (pos + 4 < tableLen) {
         const auto streamType = (RGYTSStreamType)table[pos];
         const int esPid = ((table[pos + 1] & 0x1f) << 8) | table[pos + 2];
-        const int esInfoLength = ((table[pos + 3] & 0x03) << 8) | table[pos + 4];
+        const int esInfoLength = ((table[pos + 3] & 0x0f) << 8) | table[pos + 4];
         
         const bool isVideo = streamType == RGYTSStreamType::H262_VIDEO
             || streamType == RGYTSStreamType::H264_VIDEO
@@ -2180,36 +2168,86 @@ RGY_ERR TSReplace::writeReplacedPMT(const RGYTSDemuxResult& result) {
         pos += 5 + esInfoLength;
     }
 
-    buf[2] = 0xb0 | (uint8_t)((buf.size() + 4 - 4) >> 8);
-    buf[3] = (uint8_t)(buf.size() + 4 - 4);
+    const auto sectionLength = buf.size() + 4 - 3;
+    if (sectionLength > 1021) return RGY_ERR_INVALID_BINARY;
+    buf[1] = 0xb0 | (uint8_t)(sectionLength >> 8);
+    buf[2] = (uint8_t)sectionLength;
 
-    if (m_lastPmt.size() == buf.size() + 4 &&
-        std::equal(buf.begin(), buf.end(), m_lastPmt.begin())) {
-        buf.insert(buf.end(), m_lastPmt.end() - 4, m_lastPmt.end()); // copy CRC
-    } else {
-        const uint32_t crc = calc_crc32(buf.data() + 1, static_cast<int>(buf.size() - 1));
-        buf.push_back(crc >> 24);
-        buf.push_back((crc >> 16) & 0xff);
-        buf.push_back((crc >> 8) & 0xff);
-        buf.push_back(crc & 0xff);
-        m_lastPmt = buf;
+    auto& previous = m_lastPmts[read16(table + 3)];
+    if (!previous.empty()) {
+        // A local change such as PCR PID reassignment can happen without an input version change.
+        buf[5] = previous[5];
+        if (previous.size() == buf.size() + 4 && std::equal(buf.begin(), buf.end(), previous.begin())) {
+            return writePMTSection(previous.data(), previous.size(), pid);
+        }
+        buf[5] = 0xc1 | (((buf[5] >> 1) + 1) & 0x1f) << 1;
     }
+    const uint32_t crc = calc_crc32(buf.data(), static_cast<int>(buf.size()));
+    buf.push_back(crc >> 24);
+    buf.push_back((crc >> 16) & 0xff);
+    buf.push_back((crc >> 8) & 0xff);
+    buf.push_back(crc & 0xff);
+    previous = std::move(buf);
+    return writePMTSection(previous.data(), previous.size(), pid);
+}
 
-    const auto PMT_PID = m_demuxer->selectServiceID()->pmt_pid;
+RGY_ERR TSReplace::writePMTSection(const uint8_t *section, size_t length, int pid) {
+    auto& output = m_pmtOutputs[pid];
+    output.repacketize = true;
 
-    // Create TS packets
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
-    for (size_t i = 0; i < buf.size(); i += 184) {
+    for (size_t pos = 0; pos < length;) {
         pkt.packet.clear();
         pkt.packet.push_back(0x47);
-        pkt.packet.push_back((i == 0 ? 0x40 : 0) | (uint8_t)(PMT_PID >> 8));
-        pkt.packet.push_back((uint8_t)(PMT_PID & 0xff));
-        m_pmtCounter = (m_pmtCounter + 1) & 0x0f;
-        pkt.packet.push_back(0x10 | m_pmtCounter);
-        pkt.packet.insert(pkt.packet.end(), buf.begin() + i, buf.begin() + std::min(i + 184, buf.size()));
-        pkt.packet.resize(((pkt.packet.size() - 1) / 188 + 1) * 188, 0xff);
-        writePacket(&pkt);
+        pkt.packet.push_back((pos == 0 ? 0x40 : 0) | (uint8_t)(pid >> 8));
+        pkt.packet.push_back((uint8_t)pid);
+        output.counter = (output.counter + 1) & 0x0f;
+        pkt.packet.push_back(0x10 | output.counter);
+        if (pos == 0) pkt.packet.push_back(0);
+        const auto count = std::min(188 - pkt.packet.size(), length - pos);
+        pkt.packet.insert(pkt.packet.end(), section + pos, section + pos + count);
+        pkt.packet.resize(188, 0xff);
+        if (auto err = writePacket(&pkt); err != RGY_ERR_NONE) return err;
+        pos += count;
+    }
+    return RGY_ERR_NONE;
+}
+
+RGY_ERR TSReplace::writePMTs(RGYTSPacket *packet, const RGYTSDemuxResult& result, bool pcrPidChanged) {
+    const auto selected = m_demuxer->selectServiceID();
+    if (!selected) return RGY_ERR_NONE;
+    const auto pid = packet->header.PID;
+    const bool selectedPID = pid == selected->pmt_pid;
+    const bool rewriteSelected = !m_passthroughVideo || m_removeTypeD;
+    const auto isSelected = [selected, selectedPID](const auto& psi) {
+        return selectedPID && read16(psi->data + 3) == selected->program_number;
+    };
+    if (pcrPidChanged && std::none_of(result.completedPMTs.begin(), result.completedPMTs.end(), isSelected)) {
+        if (const auto psi = m_demuxer->selectedPMT()) {
+            if (auto err = writeReplacedPMT(*psi, selected->pmt_pid); err != RGY_ERR_NONE) return err;
+        }
+    }
+    if (!selectedPID && m_removeNonTargetService) return RGY_ERR_NONE;
+
+    const auto& programs = m_demuxer->pat()->pmt;
+    const bool filteredSharedPID = m_removeNonTargetService && std::any_of(programs.begin(), programs.end(),
+        [pid, selected](const auto& program) {
+            return program.program_number != 0 && program.pmt_pid == pid && program.program_number != selected->program_number;
+        });
+    auto& output = m_pmtOutputs[pid];
+    if (!output.repacketize && !(selectedPID && rewriteSelected) && !filteredSharedPID) {
+        if (packet->header.adaptation & 1) output.counter = packet->header.Counter;
+        return writePacket(packet);
+    }
+    output.repacketize = true;
+    for (const auto& psi : result.completedPMTs) {
+        const bool target = isSelected(psi);
+        if (target && rewriteSelected) {
+            if (auto err = writeReplacedPMT(*psi, pid); err != RGY_ERR_NONE) return err;
+        } else if (target || !m_removeNonTargetService) {
+            if (auto err = writePMTSection(psi->data, 3 + psi->section_length, pid); err != RGY_ERR_NONE) return err;
+        }
     }
     return RGY_ERR_NONE;
 }
@@ -2531,12 +2569,6 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     }
     AddMessage(RGY_LOG_DEBUG, _T("Got PAT/PMT.\n"));
 
-    // ひとつのサービスしかなければ、削除するサービスはないのでm_removeNonTargetService=falseに変更する
-    if (std::count_if(pat->pmt.begin(), pat->pmt.end(), [](const auto& p) { return p.program_number > 0; }) == 1) {
-        m_removeNonTargetService = false;
-        AddMessage(RGY_LOG_DEBUG, _T("Only 1 service exist, remove non target service = false.\n"));
-    }
-
     if (!m_demuxer->isSelectedServiceFound()) {
         AddMessage(RGY_LOG_WARN, _T("Service %s not found, service ID %d will be used instead.\n"),
             (m_selectService < 0 ? serviceOrderToStr(-1 * m_selectService) : strsprintf(_T("ID %d"), m_selectService)).c_str(), service->programNumber);
@@ -2851,9 +2883,7 @@ RGY_ERR TSReplace::restruct() {
     m_startupPcrPID = m_pcrPIDReplace ? m_pcrPIDReplace : m_demuxer->service()->pidPcr;
 
     const RGYTS_PAT *pat = nullptr;
-    const RGYService *service = nullptr;
     int64_t m_pcr = TIMESTAMP_INVALID_VALUE;
-    std::unique_ptr<RGYTSDemuxResult> pmtResult;
     uniqueRGYTSPacket patPacket(nullptr, RGYTSPacketDeleter(nullptr));
 
     // 出力状態の初期化
@@ -2924,14 +2954,10 @@ RGY_ERR TSReplace::restruct() {
                     }
                 }
             }
-            auto [err, ret] = m_demuxer->parse(tspkt.get());
-            if (err != RGY_ERR_NONE) {
-                return err;
-            }
-            if (service) {
-                service = m_demuxer->service(); // parseで対象サービスが切り替わると、以前のものは解放される
-            }
-            if (ret.type == RGYTSPacketType::PMT) {
+            auto [parseErr, ret] = m_demuxer->parse(tspkt.get());
+            if (parseErr != RGY_ERR_NONE) return parseErr;
+            const auto previousPCRPID = m_pcrPIDReplace;
+            if (!ret.completedPMTs.empty()) {
                 updatePcrPID(); // PCRのPIDは途中で変わることがある
             }
 
@@ -3002,8 +3028,6 @@ RGY_ERR TSReplace::restruct() {
                     if (ret.type == RGYTSPacketType::PAT) {
                         pat = m_demuxer->pat();
                         patPacket = std::move(tspkt);
-                    } else if (ret.type == RGYTSPacketType::PMT) {
-                        pmtResult = std::make_unique<RGYTSDemuxResult>(std::move(ret));
                     } else if (isCutADTSAudio(tspkt->header.PID)) {
                         // 開始点より前に始まるPESにも、開始点以降のフレームが入っていることがある
                         if (auto err = holdADTSPacket(tspkt.get(), validPTS ? ret.pts : TIMESTAMP_INVALID_VALUE, curTimestamp); err != RGY_ERR_NONE) {
@@ -3016,15 +3040,11 @@ RGY_ERR TSReplace::restruct() {
                 outputState = TSROutputState::Output;
                 m_outputStarted = true;
                 if (pat) {
-                    if (!m_removeNonTargetService) {
-                        writePacket(patPacket.get());
-                        patPacket.reset();
-                    } else if (pat) {
-                        writeReplacedPAT(pat);
-                    }
-                    if (pmtResult) {
-                        writeReplacedPMT(*pmtResult);
-                        pmtResult.reset();
+                    if (auto err = m_removeNonTargetService ? writeReplacedPAT(pat) : writePacket(patPacket.get());
+                        err != RGY_ERR_NONE) return err;
+                    if (const auto psi = m_demuxer->selectedPMT()) {
+                        const auto selected = m_demuxer->selectServiceID();
+                        if (auto err = writeReplacedPMT(*psi, selected->pmt_pid); err != RGY_ERR_NONE) return err;
                     }
                 }
                 if (!m_audioBeforeStart.empty()) {
@@ -3039,33 +3059,21 @@ RGY_ERR TSReplace::restruct() {
 
             if (ret.type == RGYTSPacketType::PAT) {
                 pat = m_demuxer->pat();
-                if (!m_removeNonTargetService) {
-                    writePacket(tspkt.get());
+                // Keep the original PAT in passthrough once it advertises just the selected program.
+                const bool passthroughPAT = m_passthroughVideo && m_lastPat.empty() && pat
+                    && std::count_if(pat->pmt.begin(), pat->pmt.end(), [](const auto& entry) { return entry.program_number != 0; }) == 1;
+                if (!m_removeNonTargetService || passthroughPAT) {
+                    if (tspkt->header.adaptation & 1) m_patCounter = tspkt->header.Counter;
+                    if (auto err = writePacket(tspkt.get()); err != RGY_ERR_NONE) return err;
                 } else if (pat) {
-                    writeReplacedPAT(pat);
+                    if (auto err = writeReplacedPAT(pat); err != RGY_ERR_NONE) return err;
                 }
-                if (pmtResult) {
-                    writeReplacedPMT(*pmtResult);
-                    pmtResult.reset();
-                    if (m_startPoint == TSRReplaceStartPoint::FirstPacket) {
-                        m_vidDTSOutMax = m_vidFirstTimestampOut = mapToOutput(getStartPointPTS());
-                        if (auto err2 = writeReplacedVideo(); (err2 != RGY_ERR_NONE && err2 != RGY_ERR_MORE_DATA)) {
-                            return err2;
-                        }
-                    }
-                }
+            } else if (ret.type == RGYTSPacketType::PMT) {
+                if (auto err = writePMTs(tspkt.get(), ret, previousPCRPID != m_pcrPIDReplace); err != RGY_ERR_NONE) return err;
             } else {
                 // 対象のサービスの場合のみ、置換処理等を行う
                 if (m_demuxer->isPIDTargetService(tspkt->header.PID)) {
                     switch (ret.type) {
-                    case RGYTSPacketType::PMT:
-                        service = m_demuxer->service();
-                        if (m_passthroughVideo && !m_removeTypeD) {
-                            writePacket(tspkt.get()); // 内容を変えないので、そのまま出力する
-                        } else if (tspkt->header.PayloadStartFlag) {
-                            writeReplacedPMT(ret);
-                        }
-                        break;
                     case RGYTSPacketType::PCR: {
                         const auto pcr = m_demuxer->pcr();
                         if (pcr != TIMESTAMP_INVALID_VALUE) {
