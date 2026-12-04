@@ -194,6 +194,39 @@ static bool testPMTProgramNumber() {
         && std::get<1>(result).psi && read16(std::get<1>(result).psi->data + 3) == 102;
 }
 
+// Services may share a PMT PID. Each PMT must reach the service it describes.
+static bool testSharedPMTPid() {
+    for (const int target : {101, 102}) {
+        RGYTSDemuxer d;
+        d.init(nullptr, target);
+        auto pat = makePAT(0, {{0x1f0, 101}, {0x1f0, 102}});
+        d.parse(&pat);
+        for (int i = 0; i < 4; i++) {
+            auto first = makePMT(0x1f0, 101, 0x111);
+            auto second = makePMT(0x1f0, 102, 0x121);
+            first.header.Counter = (2 * i) & 15;
+            second.header.Counter = (2 * i + 1) & 15;
+            for (auto *pmt : {&first, &second}) {
+                const auto result = d.parse(pmt);
+                const auto& psi = std::get<1>(result).psi;
+                const int number = read16(pmt->packet.data() + 8);
+                if (std::get<1>(result).programNumber != number || !psi || read16(psi->data + 3) != number) {
+                    std::fprintf(stderr, "Shared PMT PID: PMT for %d reported as %d\n", number, std::get<1>(result).programNumber);
+                    return false;
+                }
+            }
+            const auto service = d.service();
+            const int expectedVideo = target == 101 ? 0x111 : 0x121;
+            if (!service || service->programNumber != target || service->vid.stream.pid != expectedVideo) {
+                std::fprintf(stderr, "Shared PMT PID: target %d selected service %d, video 0x%x\n",
+                    target, service ? service->programNumber : -1, service ? service->vid.stream.pid : -1);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool testMalformedPMT() {
     const std::vector<std::vector<uint8_t>> invalidBodies = {
         {0xe1, 0x22, 0xf4, 0x00}, // program_info_length exceeds the section
@@ -336,6 +369,7 @@ int main() {
     if (!testMultiSectionPAT()) { std::fprintf(stderr, "Multi-section PAT selection failed\n"); return 1; }
     if (!testMalformedPMT()) { std::fprintf(stderr, "Malformed PMT replaced valid state\n"); return 1; }
     if (!testPMTProgramNumber()) { std::fprintf(stderr, "PMT service mismatch\n"); return 1; }
+    if (!testSharedPMTPid()) { std::fprintf(stderr, "Shared PMT PID selected the wrong service\n"); return 1; }
     if (!testUnusablePAT()) return 1;
     if (!testTargetServiceChange()) return 1;
     if (!testInitialSync()) return 1;

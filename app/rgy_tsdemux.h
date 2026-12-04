@@ -142,7 +142,7 @@ public:
     bool isPIDExists(const int pid) const;
 protected:
     void checkPMTList();
-    RGYTSDemuxProgram *selectProgramFromPMTPID(const int pmt_pid);
+    RGYTSDemuxProgram *selectProgramFromPMTPID(const int pmt_pid, const int program_number);
     RGYTSDemuxProgram *selectProgramFromPID(const int pid);
     const RGYTS_PMT_PID *selectServiceID(const int serviceID);
     int parsePSI(RGYTS_PSI *psi, const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);

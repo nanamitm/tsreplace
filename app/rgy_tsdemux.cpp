@@ -625,9 +625,9 @@ const RGYTS_PMT_PID *RGYTSDemuxer::selectServiceID(const int serviceID) {
     return nullptr;
 }
 
-RGYTSDemuxProgram *RGYTSDemuxer::selectProgramFromPMTPID(const int pmt_pid) {
-    auto it = std::find_if(m_programs.begin(), m_programs.end(), [pmt_pid](const auto& p) {
-        return p->pmt_pid.pmt_pid == pmt_pid;
+RGYTSDemuxProgram *RGYTSDemuxer::selectProgramFromPMTPID(const int pmt_pid, const int program_number) {
+    auto it = std::find_if(m_programs.begin(), m_programs.end(), [pmt_pid, program_number](const auto& p) {
+        return p->pmt_pid.pmt_pid == pmt_pid && p->pmt_pid.program_number == program_number;
         });
     return (it != m_programs.end()) ? it->get() : nullptr;
 }
@@ -715,34 +715,46 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
     }
     // PMT
     if (m_pat) {
-        const RGYTS_PMT_PID *pmt_pid = nullptr;
+        // 複数のサービスが同じPMT PIDを共有することがある。
+        // 各サービスがすべてのパケットでセクションを組み立て、自分のprogram_numberのPMTだけを受け付ける。
+        RGYTSDemuxProgram *firstProgram = nullptr;
+        RGYTSDemuxProgram *sectionProgram = nullptr;
+        const auto target = selectServiceID();
         for (const auto& pmt : m_pat->pmt) {
-            if (packetHeader.PID == pmt.pmt_pid) {
-                pmt_pid = &pmt;
-                break;
+            if (packetHeader.PID != pmt.pmt_pid) {
+                continue;
             }
-        }
-        if (pmt_pid) {
-            auto program = selectProgramFromPMTPID(packetHeader.PID);
+            auto program = selectProgramFromPMTPID(pmt.pmt_pid, pmt.program_number);
             if (!program) {
                 // なければ新しく作って追加する
                 m_programs.push_back(std::make_unique<RGYTSDemuxProgram>());
                 program = m_programs.back().get();
-                program->pmt_pid = *pmt_pid;
+                program->pmt_pid = pmt;
             }
             parsePMT(program, pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
+            if (!firstProgram) {
+                firstProgram = program;
+            }
+            const auto& psi = program->pmtPsi;
+            if (!sectionProgram && psi.version_number && psi.table_id == 2
+                && read16(psi.data + 3) == program->pmt_pid.program_number) {
+                sectionProgram = program;
+            }
+            // 対象のserviceであるかを確認する
+            if (program->lastValidPmt && target
+                && target->pmt_pid == pmt.pmt_pid && target->program_number == pmt.program_number) {
+                m_targetService = &program->service;
+                m_retiredProgram.reset();
+            }
+        }
+        if (firstProgram) {
+            // 結果は、このパケットで組み立てたPMTが属するサービスのものを返す
+            const auto program = sectionProgram ? sectionProgram : firstProgram;
             result.type = RGYTSPacketType::PMT;
             if (program->lastValidPmt) {
                 result.psi = std::make_unique<RGYTS_PSI>(*program->lastValidPmt);
             }
             result.programNumber = program->pmt_pid.program_number;
-
-            // 対象のserviceであるかを確認する
-            auto pmt_pid = selectServiceID();
-            if (program->lastValidPmt && pmt_pid && pmt_pid->pmt_pid == program->pmt_pid.pmt_pid) {
-                m_targetService = &program->service;
-                m_retiredProgram.reset();
-            }
             return { RGY_ERR_NONE, std::move(result) };
         }
     }
