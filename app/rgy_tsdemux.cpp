@@ -639,8 +639,12 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
 
     // PAT
     if (packetHeader.PID == 0x00) {
-        m_pat = parsePAT(pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
-        checkPMTList();
+        // 受信エラー等でPATが壊れている場合、セクションが未完成の場合、サービスがひとつもない場合は、直前の正常なPATを使い続ける
+        auto pat = parsePAT(pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
+        if (pat && std::any_of(pat->pmt.begin(), pat->pmt.end(), [](const auto& p) { return p.program_number != 0; })) {
+            m_pat = std::move(pat);
+            checkPMTList();
+        }
         result.type = RGYTSPacketType::PAT;
         return { RGY_ERR_NONE, std::move(result) };
     }

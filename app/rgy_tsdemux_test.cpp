@@ -151,7 +151,32 @@ static bool testTargetServiceChange() {
     return true;
 }
 
+// 壊れたPATやサービスのないPATでは、直前の正常なPATを維持する。
+static bool testUnusablePAT() {
+    auto broken = makePAT(1, { { 0x1f2, 102 } });
+    broken.packet[20] ^= 0xff; // CRC
+    for (const auto& unusable : { makePAT(1, {}), makePAT(1, { { 0x10, 0 } }), broken }) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, 0);
+        demuxer.parse(&unusable);
+        if (demuxer.pat()) return false;
+        const auto valid = makePAT(0, { { 0x10, 0 }, { 0x1f0, 101 } });
+        const auto pmt = makePMT(0x1f0, 101, 0x111);
+        demuxer.parse(&valid);
+        demuxer.parse(&pmt);
+        demuxer.parse(&unusable);
+        const auto selected = demuxer.selectServiceID();
+        if (!demuxer.pat() || demuxer.pat()->pmt.size() != 2 || !selected || selected->program_number != 101
+            || !demuxer.isPIDTargetService(0x111)) {
+            std::fprintf(stderr, "使用できないPATで直前のPATが失われました\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!testUnusablePAT()) return 1;
     if (!testTargetServiceChange()) return 1;
     if (!testInitialSync()) return 1;
     for (const int unitSize : {188, 192, 204}) {
