@@ -88,6 +88,8 @@ int findsync(const uint8_t *data, const int data_size, int *unit_size) {
             }
         }
     }
+    // 見つからなかった場合に最後に試したサイズを残すと、以後そのサイズでしか探索されなくなるため、元に戻す
+    *unit_size = orig_unit_size;
     return -1;
 }
 
@@ -122,6 +124,7 @@ RGYTSDemuxer::RGYTSDemuxer() :
     m_pat(),
     m_patPsi(),
     m_programs(),
+    m_retiredProgram(),
     m_targetService(nullptr),
     m_pcr(-1) {
 
@@ -577,6 +580,13 @@ RGYTSDemuxProgram *RGYTSDemuxer::selectProgramFromPID(const int pid) {
             }
         }
     }
+    if (m_retiredProgram) {
+        for (const auto& stream : m_retiredProgram->service.pidList) {
+            if (stream.pid == pid) {
+                return m_retiredProgram.get();
+            }
+        }
+    }
     return nullptr;
 }
 
@@ -616,6 +626,13 @@ void RGYTSDemuxer::checkPMTList() {
             m_programs[i]->pmt_pid = m_pat->pmt[i];
         }
     }
+    // 対象サービスがPATから消えた場合やPMTのPIDが変わった場合も、次の対象のPMTが届くまではm_targetServiceから参照される
+    for (auto& program : program_tmp) {
+        if (program && m_targetService == &program->service) {
+            m_retiredProgram = std::move(program);
+            break;
+        }
+    }
 }
 
 std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt) {
@@ -624,8 +641,9 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
 
     // PAT
     if (packetHeader.PID == 0x00) {
-        // 受信エラー等でPATが壊れている場合や、セクションが未完成の場合は、直前の正常なPATを使い続ける
-        if (auto pat = parsePAT(pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter); pat) {
+        // 受信エラー等でPATが壊れている場合、セクションが未完成の場合、サービスがひとつもない場合は、直前の正常なPATを使い続ける
+        auto pat = parsePAT(pkt->payload(), packetHeader.payloadSize, packetHeader.PayloadStartFlag, packetHeader.Counter);
+        if (pat && std::any_of(pat->pmt.begin(), pat->pmt.end(), [](const auto& p) { return p.program_number != 0; })) {
             m_pat = std::move(pat);
             checkPMTList();
         }
@@ -660,6 +678,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
             auto pmt_pid = selectServiceID();
             if (program->lastValidPmt && pmt_pid && pmt_pid->pmt_pid == program->pmt_pid.pmt_pid) {
                 m_targetService = &program->service;
+                m_retiredProgram.reset();
             }
             return { RGY_ERR_NONE, std::move(result) };
         }
@@ -669,6 +688,12 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
     // PIDからどのserviceか検索する
     auto service = selectProgramFromPID(packetHeader.PID);
     if (service) {
+        if (service == m_retiredProgram.get() && packetHeader.PID == service->pmt_pid.pmt_pid) {
+            // PATから消えたPMTは解析も出力もしない
+            result.type = RGYTSPacketType::UNKNOWN;
+            result.programNumber = service->pmt_pid.program_number;
+            return { RGY_ERR_NONE, std::move(result) };
+        }
         // 見つかったらprogramNumberを設定する
         result.programNumber = service->pmt_pid.program_number;
         // stream_typeも設定
