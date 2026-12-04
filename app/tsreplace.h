@@ -328,6 +328,7 @@ protected:
     std::unique_ptr<FILE, fp_deleter> m_fpTSOut; // 出力tsファイル
     std::vector<char> m_fpTSOutStdioBuf; // 出力ファイルのstdioバッファ (setvbuf用)
     std::atomic<bool> m_inputAbort; // 入力スレッドの終了要求
+    std::atomic<bool> m_inputError; // 入力の読み込みエラーが発生した
     std::unique_ptr<std::thread> m_threadInputTS; // オリジナルts読み込みスレッド
     std::unique_ptr<std::thread> m_threadOutputTS; // ファイル出力用の書き込みスレッド
     std::unique_ptr<RGYQueueBuffer> m_queueOutput; // ファイル出力用の書き込みキュー

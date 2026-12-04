@@ -1028,6 +1028,7 @@ TSReplace::TSReplace() :
     m_fpTSOut(),
     m_fpTSOutStdioBuf(),
     m_inputAbort(false),
+    m_inputError(false),
     m_threadInputTS(),
     m_threadOutputTS(),
     m_queueOutput(),
@@ -1179,6 +1180,9 @@ RGY_ERR TSReplace::close() {
     }
     if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE && sts == RGY_ERR_NONE) {
         sts = err;
+    }
+    if (m_inputError && sts == RGY_ERR_NONE) {
+        sts = RGY_ERR_UNKNOWN;
     }
     if (m_copyFileTs
         && _tcscmp(m_fileOut.c_str(), _T("-")) != 0
@@ -1430,6 +1434,10 @@ RGY_ERR TSReplace::readTS(std::vector<uniqueRGYTSPacket>& packetBuffer) {
                         }
                     }
                 }
+            }
+            if (ferror(m_fpTSIn.get())) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to read input.\n"));
+                m_inputError = true;
             }
             AddMessage(RGY_LOG_DEBUG, _T("Reached input ts EOF.\n"));
             if (m_queueInputEncoder) m_queueInputEncoder->setEOF();
