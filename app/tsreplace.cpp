@@ -1683,10 +1683,18 @@ bool splitPESHeaderAndPayload(const std::vector<uint8_t>& pesData,
 
 } // namespace
 
+// PTSにもとづいてカットする音声・字幕・文字スーパーのPIDかどうか
+bool TSReplace::isCutPES(uint16_t pid) const {
+    const auto service = m_demuxer->service();
+    return cutMode() && service != nullptr
+        && tsrIsPESCutTargetPID(pid, service->aud0.stream.pid, service->aud1.stream.pid,
+            service->cap.stream.pid, service->pidSuperimpose);
+}
+
 // フレーム単位でカットする音声のPIDかどうか
 bool TSReplace::isCutADTSAudio(uint16_t pid) const {
     const auto service = m_demuxer->service();
-    if (!cutMode() || service == nullptr || pid == service->pidPcr) {
+    if (!cutMode() || service == nullptr) {
         return false;
     }
     for (const auto& stream : { service->aud0.stream, service->aud1.stream }) {
@@ -1726,6 +1734,9 @@ RGY_ERR TSReplace::holdADTSPacket(const RGYTSPacket *pkt, int64_t pts, int64_t s
     }
     if (state.seenPUSI && pkt->header.payloadSize > 0) {
         state.heldPackets.push_back(pkt->packet);
+        // PCRは保留せず別に出力するので、ここには残さない
+        std::vector<uint8_t> pcrPacket;
+        tsrExtractPCRPacket(state.heldPackets.back().data(), pcrPacket);
         const auto *payload = pkt->payload();
         state.heldPESData.insert(state.heldPESData.end(), payload, payload + pkt->header.payloadSize);
     }
@@ -1800,6 +1811,30 @@ RGY_ERR TSReplace::finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool
         }
     }
     return RGY_ERR_NONE;
+}
+
+// カット対象のPESのパケットを出力する
+RGY_ERR TSReplace::writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, int64_t sourceClock) {
+    const auto pid = pkt->header.PID;
+    if (isCutADTSAudio(pid)) {
+        // 音声はフレーム単位でカットするので、PESが揃ってから出力する。
+        return holdADTSPacket(pkt, result.pts, sourceClock);
+    }
+    auto& state = m_pidCutState[pid];
+    if (pkt->header.PayloadStartFlag) {
+        const auto referenceTimestamp = tsrPESCutReferenceTimestamp(result.pts, sourceClock);
+        auto keepPES = !isCutTimestamp(referenceTimestamp)
+            && (tailTrimPTS() == TIMESTAMP_INVALID_VALUE || referenceTimestamp == TIMESTAMP_INVALID_VALUE
+                || diffTimestampTsAMinusB(referenceTimestamp, tailTrimPTS()) < 0);
+        if (keepPES && result.pts != TIMESTAMP_INVALID_VALUE
+            && !tsPacketRewritePESTimestamps(pkt->packet.data(), pkt->datasize(), mapToOutput(result.pts), mapToOutput(result.dts))) {
+            AddMessage(RGY_LOG_WARN, _T("PID 0x%04x: Failed to rewrite timestamps in the PES header; dropping this PES.\n"), pid);
+            keepPES = false;
+        }
+        state.seenPUSI = true;
+        state.keepPES = keepPES;
+    }
+    return (state.seenPUSI && state.keepPES) ? writePacket(pkt) : RGY_ERR_NONE;
 }
 
 RGY_ERR TSReplace::flushHeldADTSPES(bool dropIncompleteFrame) {
@@ -2595,7 +2630,6 @@ RGY_ERR TSReplace::restruct() {
     auto outputState = (trimHead() && m_startTimestampSrc != TIMESTAMP_INVALID_VALUE) ? TSROutputState::Cutting : TSROutputState::Output;
     m_outputStarted = outputState == TSROutputState::Output;
     bool replaceDelayOutputAudioStarted = false; // m_replaceDelay > 0の場合に、音声出力を開始したかどうかのフラグ
-    bool warnedADTSAudioPCR = false;
     bool tailTrimReached = false;
     std::vector<uint16_t> tailAudioPIDs;
 
@@ -2777,17 +2811,6 @@ RGY_ERR TSReplace::restruct() {
                     switch (ret.type) {
                     case RGYTSPacketType::PMT:
                         service = m_demuxer->service();
-                        if (!warnedADTSAudioPCR && cutMode() && service != nullptr
-                            && service->pidPcr > 0
-                            && ((service->aud0.stream.type == RGYTSStreamType::ADTS_TRANSPORT
-                                    && service->pidPcr == service->aud0.stream.pid)
-                                || (service->aud1.stream.type == RGYTSStreamType::ADTS_TRANSPORT
-                                    && service->pidPcr == service->aud1.stream.pid))) {
-                            AddMessage(RGY_LOG_WARN,
-                                _T("PCR shares audio PID 0x%04x; ADTS frame boundary alignment is disabled.\n"),
-                                service->pidPcr);
-                            warnedADTSAudioPCR = true;
-                        }
                         if (tspkt->header.PayloadStartFlag) {
                             writeReplacedPMT(ret);
                         }
@@ -2807,9 +2830,16 @@ RGY_ERR TSReplace::restruct() {
                                 return err;
                             }
                         }
-                        if (!isCutTimestamp(pcr)) {
+                        // PCRが音声などのPIDに含まれる場合は、PCRとPESを別々にカットする
+                        RGYTSPacket pcrPacket = {};
+                        const auto isPES = isCutPES(tspkt->header.PID);
+                        if (isPES) {
+                            tsrExtractPCRPacket(tspkt->packet.data(), pcrPacket.packet);
+                        }
+                        auto outputPacket = isPES ? &pcrPacket : tspkt.get();
+                        if (!isCutTimestamp(pcr) && outputPacket->datasize() > 0) {
                             if (cutMode()) {
-                                auto *packet = tspkt->packet.data();
+                                auto *packet = outputPacket->packet.data();
                                 const auto pcrBase = tsPacketReadPCRBase(packet);
                                 if (pcrBase >= 0) {
                                     tsPacketWritePCRBase(packet, mapToOutput(pcrBase));
@@ -2819,7 +2849,12 @@ RGY_ERR TSReplace::restruct() {
                                     tsPacketWriteOPCRBase(packet, mapToOutput(opcrBase));
                                 }
                             }
-                            writePacket(tspkt.get());
+                            writePacket(outputPacket);
+                        }
+                        if (isPES) {
+                            if (auto err = writeCutPES(tspkt.get(), ret, curTimestamp); err != RGY_ERR_NONE) {
+                                return err;
+                            }
                         }
                         break;
                     }
@@ -2858,36 +2893,11 @@ RGY_ERR TSReplace::restruct() {
                                     }
                                 }
                             }
-                            if (isCutADTSAudio(tspkt->header.PID)) {
-                                // 音声はフレーム単位でカットするので、PESが揃ってから出力する。
-                                if (auto err = holdADTSPacket(tspkt.get(), ret.pts, curTimestamp); err != RGY_ERR_NONE) {
+                            if (isCutPES(tspkt->header.PID)) {
+                                if (auto err = writeCutPES(tspkt.get(), ret, curTimestamp); err != RGY_ERR_NONE) {
                                     return err;
                                 }
                                 outputPkt = false;
-                            } else if (const auto target = m_demuxer->service(); cutMode() && target != nullptr
-                                && tsrIsPESCutTargetPID(tspkt->header.PID,
-                                    target->aud0.stream.pid, target->aud1.stream.pid,
-                                    target->cap.stream.pid, target->pidSuperimpose)) {
-                                auto& state = m_pidCutState[tspkt->header.PID];
-                                if (tspkt->header.PayloadStartFlag) {
-                                    const auto referenceTimestamp = tsrPESCutReferenceTimestamp(ret.pts, curTimestamp);
-                                    auto keepPES = outputPkt && !state.tailTrimPESFound
-                                        && (referenceTimestamp == TIMESTAMP_INVALID_VALUE || !isCutTimestamp(referenceTimestamp));
-                                    if (keepPES && ret.pts != TIMESTAMP_INVALID_VALUE) {
-                                        auto *packet = tspkt->packet.data();
-                                        if (!tsPacketRewritePESTimestamps(packet, tspkt->datasize(),
-                                            mapToOutput(ret.pts), mapToOutput(ret.dts))) {
-                                            AddMessage(RGY_LOG_WARN, _T("PID 0x%04x: Failed to rewrite timestamps in the PES header; dropping this PES.\n"),
-                                                tspkt->header.PID);
-                                            keepPES = false;
-                                        }
-                                    }
-                                    state.seenPUSI = true;
-                                    state.keepPES = keepPES;
-                                }
-                                if (!state.seenPUSI || !state.keepPES) {
-                                    outputPkt = false;
-                                }
                             }
                             if (outputPkt) {
                                 writePacket(tspkt.get());

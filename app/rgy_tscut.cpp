@@ -228,6 +228,25 @@ bool tsrIsPESCutTargetPID(uint16_t packetPid, int aud0Pid, int aud1Pid, int capt
     return matches(aud0Pid) || matches(aud1Pid) || matches(captionPid) || matches(superimposePid);
 }
 
+bool tsrExtractPCRPacket(uint8_t *pkt188, std::vector<uint8_t>& pcrPacket) {
+    if (tsPacketReadPCRBase(pkt188) < 0) {
+        return false;
+    }
+    const auto clockSize = size_t{ 6 } + ((tsPacketReadOPCRBase(pkt188) >= 0) ? 6 : 0);
+    pcrPacket.assign(188, 0xff);
+    pcrPacket[0] = pkt188[0];
+    pcrPacket[1] = pkt188[1] & 0x1f;
+    pcrPacket[2] = pkt188[2];
+    pcrPacket[3] = 0x20 | (pkt188[3] & 0x0f);
+    pcrPacket[4] = 183;
+    pcrPacket[5] = pkt188[5] & ((clockSize > 6) ? 0x98 : 0x90); // discontinuity_indicatorはPCRに対応する
+    std::copy(pkt188 + 6, pkt188 + 6 + clockSize, pcrPacket.begin() + 6);
+
+    pkt188[5] &= 0x60; // random_access_indicatorとes_priority以外は、スタッフィングに置き換える
+    std::fill(pkt188 + 6, pkt188 + 5 + pkt188[4], (uint8_t)0xff);
+    return true;
+}
+
 int64_t tsrPESCutReferenceTimestamp(int64_t pts, int64_t sourceClock) {
     // PTS を持たない PES は、その時点で直近に確定した source clock で判定する。
     return pts != TIMESTAMP_INVALID_VALUE ? pts : sourceClock;

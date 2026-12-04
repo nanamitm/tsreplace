@@ -31,6 +31,9 @@ bool tsPacketWriteOPCRBase(uint8_t *pkt188, int64_t opcrBase);
 bool tsPacketRewritePESTimestamps(uint8_t *pkt188, size_t size, int64_t pts, int64_t dts);
 // 対象サービス内で PES 単位のカットを行う PID かを判定する。
 bool tsrIsPESCutTargetPID(uint16_t packetPid, int aud0Pid, int aud1Pid, int captionPid, int superimposePid);
+// PESと同じPIDで送られてきたPCR/OPCRを、PCRだけのパケットとして取り出す。
+// 取り出した後のpkt188には、PCR/OPCRは残らない。PCRがなければfalseを返す。
+bool tsrExtractPCRPacket(uint8_t *pkt188, std::vector<uint8_t>& pcrPacket);
 // PES に PTS がなければ、直近の source clock をカット判定に使う。
 int64_t tsrPESCutReferenceTimestamp(int64_t pts, int64_t sourceClock);
 

@@ -470,6 +470,25 @@ void testPESCutSelection() {
         "PTS と source clock がともに未確定なら判定時刻も未確定にする");
 }
 
+void testExtractPCR() {
+    auto packet = makeTSPacket(0x0110, 0x03, 5);
+    packet[1] |= 0x40;
+    packet[4] = 30;
+    packet[5] = 0xd8; // discontinuity, random_access, PCR, OPCR
+    const auto original = packet;
+    expect(tsPacketWritePCRBase(packet.data(), 0x123456789LL) && tsPacketWriteOPCRBase(packet.data(), 0x1ffffffffLL), "PCRとOPCRを書き込む");
+    std::vector<uint8_t> pcr;
+    expect(tsrExtractPCRPacket(packet.data(), pcr) && pcr.size() == 188, "PESと同じパケットのPCRを取り出す");
+    expect(pcr[0] == 0x47 && pcr[1] == 0x01 && pcr[2] == 0x10 && pcr[3] == 0x25 && pcr[4] == 183,
+        "取り出したPCRは、ペイロードのないパケットになる");
+    expect(tsPacketReadPCRBase(pcr.data()) == 0x123456789LL && tsPacketReadOPCRBase(pcr.data()) == 0x1ffffffffLL,
+        "取り出したPCRとOPCRの値を保持する");
+    expect(tsPacketReadPCRBase(packet.data()) < 0 && tsPacketReadOPCRBase(packet.data()) < 0 && packet[5] == 0x40
+        && packet[4] == original[4] && std::equal(packet.begin() + 5 + packet[4], packet.end(), original.begin() + 5 + packet[4]),
+        "元のパケットからPCRだけを取り除き、ペイロードを変更しない");
+    expect(!tsrExtractPCRPacket(packet.data(), pcr), "PCRのないパケットは変更しない");
+}
+
 std::vector<uint8_t> makeADTSFrame(size_t frameLength, uint8_t fill) {
     std::vector<uint8_t> frame(frameLength, fill);
     frame[0] = 0xff;
@@ -671,6 +690,7 @@ int main() {
     testPCRReadWrite();
     testPESRewrite();
     testPESCutSelection();
+    testExtractPCR();
     testADTSParser();
     testPESPacketize();
     testContinuityRewriter();

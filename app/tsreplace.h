@@ -266,10 +266,12 @@ protected:
     RGY_ERR initOutputThread();     // ファイル出力用の非同期書き込みスレッドを初期化する
     RGY_ERR flushOutputBuffer();    // 蓄積した出力バッファを書き込みキューへ送る
     RGY_ERR writePacket(RGYTSPacket *pkt);
+    bool isCutPES(uint16_t pid) const;
     bool isCutADTSAudio(uint16_t pid) const;
     bool keepADTSFrame(int64_t pts, int64_t sourceClock) const;
     RGY_ERR holdADTSPacket(const RGYTSPacket *pkt, int64_t pts, int64_t sourceClock);
     RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool dropIncompleteFrame);
+    RGY_ERR writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, int64_t sourceClock);
     RGY_ERR flushHeldADTSPES(bool dropIncompleteFrame = false);
     void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
