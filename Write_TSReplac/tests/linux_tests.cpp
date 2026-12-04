@@ -149,7 +149,6 @@ int main(int argc, char** argv) {
                 check(outputs.back().filename().native().size() == 255 && api.stop(first.id), "stop longest file name");
             }
             for (const auto& bad : {std::make_pair("TsreplaceOptions", "--output forbidden.ts"), std::make_pair("TsreplaceOptions", "--service '101"),
-                                    std::make_pair("TsreplaceOptions", "--service -12"), std::make_pair("TsreplaceOptions", "--service 101abc"),
                                     std::make_pair("EncoderPath", "missing"), std::make_pair("HostPath", "missing")}) {
                 set(bad.first, bad.second);
                 check(!api.begin(first.id, root / "bad.ts"), bad.second);
@@ -157,6 +156,12 @@ int main(int argc, char** argv) {
                 if (std::string(bad.first) == "HostPath") set("HostPath", "TSReplacHost");
             }
             check(!fs::exists(root / "bad.ts"), "rejected settings leave no file");
+            // Options only known to the core are rejected by the Host, which logs the reason.
+            for (const char* options : {"--service -12", "--service 101abc", "--service"}) {
+                set("TsreplaceOptions", options);
+                check(!api.begin(first.id, root / "bad-service.ts"), options);
+            }
+            set("TsreplaceOptions", "");
             // A Host must not keep descriptors of this process open, for example a tuner device.
             int leak[2];
             check(pipe(leak) == 0, "pipe");
