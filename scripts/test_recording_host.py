@@ -90,7 +90,8 @@ def record_child(runtime, source, output, may_fail=False):
         api.DeleteCtrl(control)
         return
     tick = time.perf_counter()
-    assert api.StopSave(control)
+    # A failure can also arrive after the last block. StopSave reports it then.
+    assert api.StopSave(control) or may_fail
     elapsed = time.perf_counter() - tick
     assert elapsed < 0.5, elapsed
     assert api.DeleteCtrl(control)
