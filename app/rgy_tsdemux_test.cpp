@@ -54,7 +54,40 @@ static bool testSplit(std::vector<uint8_t> input, const std::vector<uint8_t>& ex
     return true;
 }
 
+// 先頭付近の破損で最初の同期検索に失敗しても、その先の正常なパケットから復帰する。
+static bool testInitialSync() {
+    const int unitSize = 188;
+    const auto packets = makePackets(unitSize, 200);
+    for (const size_t chunkSize : {size_t(unitSize * 8), size_t(16 * 1024), packets.size()}) {
+        for (const int broken : {0, 1, 5, 31}) {
+            auto input = packets;
+            input[unitSize * broken] = 0;
+            RGYTSPacketSplitter splitter;
+            splitter.init(nullptr);
+            size_t count = 0;
+            for (size_t pos = 0; pos < input.size(); pos += chunkSize) {
+                auto [err, split] = splitter.split(input.data() + pos, std::min(chunkSize, input.size() - pos));
+                if (err != RGY_ERR_NONE) return false;
+                for (const auto& packet : split) {
+                    if (packet->packet.size() != unitSize) return false;
+                    count++;
+                }
+            }
+            // 失われてよいのは、壊れたパケットまでの先頭部分だけ。
+            if (count < size_t(200 - broken - 1)) {
+                std::fprintf(stderr, "先頭の破損から復帰できません: 破損%d/%zu、出力%zu\n", broken, chunkSize, count);
+                return false;
+            }
+        }
+        auto junk = packets;
+        junk.insert(junk.begin(), unitSize + 12, 0);
+        if (!testSplit(junk, packets, unitSize, chunkSize)) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!testInitialSync()) return 1;
     for (const int unitSize : {188, 192, 204}) {
         const auto packets = makePackets(unitSize, 80);
         for (const size_t chunkSize : {size_t(1), size_t(187), size_t(1024), packets.size()}) {

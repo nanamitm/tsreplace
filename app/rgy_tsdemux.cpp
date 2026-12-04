@@ -88,6 +88,8 @@ int findsync(const uint8_t *data, const int data_size, int *unit_size) {
             }
         }
     }
+    // 見つからなかった場合に最後に試したサイズを残すと、以後そのサイズでしか探索されなくなるため、元に戻す
+    *unit_size = orig_unit_size;
     return -1;
 }
 
