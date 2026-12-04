@@ -175,7 +175,26 @@ static bool testUnusablePAT() {
     return true;
 }
 
+static bool testPMTProgramNumber() {
+    RGYTSDemuxer d;
+    d.init(nullptr, 102);
+    auto pat = makePAT(0, {{0x1f0, 102}});
+    auto wrong = makePMT(0x1f0, 101, 0x111);
+    d.parse(&pat);
+    d.parse(&wrong);
+    if (d.service()) return false;
+    auto correct = makePMT(0x1f0, 102, 0x121);
+    correct.header.Counter = 1;
+    d.parse(&correct);
+    if (!d.service() || d.service()->programNumber != 102) return false;
+    wrong.header.Counter = 2;
+    auto result = d.parse(&wrong);
+    return d.service()->programNumber == 102 && d.service()->vid.stream.pid == 0x121
+        && std::get<1>(result).psi && read16(std::get<1>(result).psi->data + 3) == 102;
+}
+
 int main() {
+    if (!testPMTProgramNumber()) { std::fprintf(stderr, "PMT service mismatch\n"); return 1; }
     if (!testUnusablePAT()) return 1;
     if (!testTargetServiceChange()) return 1;
     if (!testInitialSync()) return 1;

@@ -377,7 +377,8 @@ void RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, 
     for (int done = 0; !done; ) {
         done = parsePSI(&program->pmtPsi, payload, payloadSize, unitStart, counter);
         AddMessage(RGY_LOG_DEBUG, _T("PMT section length %d, version_number %d\n"), program->pmtPsi.section_length, program->pmtPsi.version_number);
-        if (program->pmtPsi.version_number && program->pmtPsi.table_id == 2 && program->pmtPsi.current_next_indicator) {
+        if (program->pmtPsi.version_number && program->pmtPsi.table_id == 2 && program->pmtPsi.current_next_indicator
+            && read16(program->pmtPsi.data + 3) == program->pmt_pid.program_number) {
             parsePMT(program);
             program->lastValidPmt = std::make_unique<RGYTS_PSI>(program->pmtPsi);
         }
