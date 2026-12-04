@@ -886,11 +886,6 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
                 av_packet_unref(pkt.get());
                 continue;
             } else if (!m_Demux.video.gotFirstKeyframe) {
-                if (pkt->flags & AV_PKT_FLAG_DISCARD) {
-                    //timestampが正常に設定されておらず、移乗動作の原因となるので、
-                    //AV_PKT_FLAG_DISCARDがついている最初のフレームは無視する
-                    continue;
-                }
                 //ここに入った場合は、必ず最初のキーフレーム
                 m_Demux.video.streamFirstKeyPts = (pkt->pts == AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 if (m_Demux.video.streamFirstKeyPts == AV_NOPTS_VALUE) {
@@ -991,6 +986,36 @@ RGY_ERR TSReplaceVideo::fillPackets() {
     for (auto& pkt : m_packets) {
         if (auto err = fixPacketTimestamps(pkt.get()); err != RGY_ERR_NONE) {
             return err;
+        }
+    }
+    if (firstPackets && (m_packets.front()->flags & AV_PKT_FLAG_DISCARD) != 0) {
+        // mp4の編集リストで先頭が非表示になっている場合、最初に表示するフレームを置換映像の起点とする
+        int64_t firstShownPts = AV_NOPTS_VALUE;
+        for (size_t i = 0; ; i++) {
+            if (i >= m_packets.size()) {
+                if (auto err = readPackets(); err == RGY_ERR_MORE_DATA) {
+                    break;
+                } else if (err != RGY_ERR_NONE) {
+                    return err;
+                }
+                for (size_t j = i; j < m_packets.size(); j++) {
+                    if (auto err = fixPacketTimestamps(m_packets[j].get()); err != RGY_ERR_NONE) {
+                        return err;
+                    }
+                }
+            }
+            const auto pkt = m_packets[i].get();
+            if (firstShownPts != AV_NOPTS_VALUE && pkt->dts >= firstShownPts) {
+                break; // これ以降のPTSは、必ずfirstShownPtsより後になる
+            }
+            if ((pkt->flags & AV_PKT_FLAG_DISCARD) == 0 && (firstShownPts == AV_NOPTS_VALUE || pkt->pts < firstShownPts)) {
+                firstShownPts = pkt->pts;
+            }
+        }
+        if (firstShownPts != AV_NOPTS_VALUE) {
+            AddMessage(RGY_LOG_DEBUG, _T("first shown frame: timestamp %lld, first key frame: timestamp %lld.\n"),
+                (long long int)firstShownPts, (long long int)m_Demux.video.streamFirstKeyPts);
+            m_Demux.video.streamFirstKeyPts = firstShownPts;
         }
     }
     return RGY_ERR_NONE;
