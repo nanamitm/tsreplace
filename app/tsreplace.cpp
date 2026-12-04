@@ -40,7 +40,15 @@
 #include "tsreplace.h"
 #include "rgy_ts_preroll.h"
 
-static const TCHAR *serviceNum[] = {_T(""), _T("1st"), _T("2nd"), _T("3rd"), _T("4th"), _T("5th"), _T("6th"), _T("7th"), _T("8th"), _T("9th")};
+// サービスの並び順(1, 2, 3, ...)を表示用の文字列(1st, 2nd, 3rd, ...)にする
+static tstring serviceOrderToStr(const int order) {
+    const int tens = order % 100;
+    const auto suffix = (11 <= tens && tens <= 13) ? _T("th")
+        : (order % 10 == 1) ? _T("st")
+        : (order % 10 == 2) ? _T("nd")
+        : (order % 10 == 3) ? _T("rd") : _T("th");
+    return strsprintf(_T("%d%s"), order, suffix);
+}
 
 static const int64_t WRAP_AROUND_VALUE = (1LL << 33);
 static const int64_t WRAP_AROUND_CHECK_VALUE = ((1LL << 32) - 1);
@@ -1351,7 +1359,7 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
     AddMessage(RGY_LOG_INFO, _T("Remove TypeD: %s.\n"), m_removeTypeD ? _T("on") : _T("off"));
     if (m_selectService) {
         if (m_selectService < 0) {
-            AddMessage(RGY_LOG_INFO, _T("Target Service         : %s.\n"), serviceNum[-1 * m_selectService]);
+            AddMessage(RGY_LOG_INFO, _T("Target Service         : %s.\n"), serviceOrderToStr(-1 * m_selectService).c_str());
         } else {
             AddMessage(RGY_LOG_INFO, _T("Target Service         : %d.\n"), m_selectService);
         }
@@ -3036,6 +3044,44 @@ int parse_log_level_param(const TCHAR *option_name, const TCHAR *arg_value, RGYP
     return 0;
 }
 
+// 文字列全体が数値で、範囲内の場合のみtrueを返す (suffixを指定した場合は、数値の後の文字列を返す)
+static bool parse_int_value(const TCHAR *str, const int base, const int64_t minValue, const int64_t maxValue, int64_t& value, tstring *suffix = nullptr) {
+    try {
+        size_t consumed = 0;
+        const int64_t result = std::stoll(str, &consumed, base);
+        if (result < minValue || maxValue < result || (suffix == nullptr && str[consumed] != _T('\0'))) {
+            return false;
+        }
+        if (suffix) {
+            *suffix = str + consumed;
+        }
+        value = result;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// サービスIDはそのまま、並び順(1st, 2nd, ...)は負の値にして返す
+static bool parse_service_value(const TCHAR *str, int& service) {
+    int64_t value = 0;
+    const bool hex = str[0] == _T('0') && (str[1] == _T('x') || str[1] == _T('X'));
+    if (parse_int_value(str, hex ? 16 : 10, 0, 0xffff, value)) {
+        service = (int)value;
+        return true;
+    }
+    tstring suffix;
+    if (!hex && parse_int_value(str, 10, 1, 0xffff, value, &suffix)) {
+        for (const auto order : { _T("st"), _T("nd"), _T("rd"), _T("th") }) {
+            if (_tcsicmp(suffix.c_str(), order) == 0) {
+                service = -(int)value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 #define IS_OPTION(x) (0 == _tcscmp(option_name, _T(x)))
 
 int parse_print_options(const TCHAR *option_name) {
@@ -3220,26 +3266,9 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
     }
     if (IS_OPTION("service")) {
         i++;
-        for (int isn = 1; isn < (int)_countof(serviceNum); isn++) {
-            if (_tcsicmp(strInput[i], serviceNum[isn]) == 0) {
-                prm.selectService = -1 * isn;
-                return 0;
-            }
-        }
-        if (strInput[i][0] == _T('0') && strInput[i][1] == _T('x')) {
-            try {
-                prm.selectService = std::stoi(strInput[i], nullptr, 16);
-            } catch (...) {
-                _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
-                return 1;
-            }
-        } else {
-            try {
-                prm.selectService = std::stoi(strInput[i]);
-            } catch (...) {
-                _ftprintf(stderr, _T("Unknown value for --%s: \"%s\""), option_name, strInput[i]);
-                return 1;
-            }
+        if (!parse_service_value(strInput[i], prm.selectService)) {
+            _ftprintf(stderr, _T("Invalid value for --%s: \"%s\" (expected service id 0-65535 or 1st, 2nd, 3rd, ...)\n"), option_name, strInput[i]);
+            return 1;
         }
         return 0;
     }
