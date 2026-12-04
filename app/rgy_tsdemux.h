@@ -134,6 +134,7 @@ public:
     const int64_t pcr() const { return m_pcr; }
     const RGYService *service() const { return m_targetService; }
     const RGYTS_PMT_PID *selectServiceID();
+    bool isSelectedServiceFound() const; // 指定されたサービスがPATに存在するかどうか (指定がなければtrue)
     void resetPCR();
     void resetPSICache();
     bool isPIDTargetService(const int pid) const;

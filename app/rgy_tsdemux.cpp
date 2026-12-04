@@ -527,6 +527,19 @@ bool RGYTSDemuxer::isPIDExists(const int pid) const {
     return false;
 }
 
+bool RGYTSDemuxer::isSelectedServiceFound() const {
+    if (m_selectServiceID == 0) {
+        return true;
+    }
+    if (!m_pat) {
+        return false;
+    }
+    if (m_selectServiceID < 0) {
+        return std::count_if(m_pat->pmt.begin(), m_pat->pmt.end(), [](const auto& p) { return p.program_number != 0; }) >= -m_selectServiceID;
+    }
+    return std::any_of(m_pat->pmt.begin(), m_pat->pmt.end(), [this](const auto& p) { return p.program_number == m_selectServiceID; });
+}
+
 const RGYTS_PMT_PID *RGYTSDemuxer::selectServiceID() {
     return selectServiceID(m_selectServiceID);
 }

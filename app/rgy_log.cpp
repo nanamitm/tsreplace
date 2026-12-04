@@ -37,6 +37,9 @@
 #include "gpu_info.h"
 #include "rgy_filesystem.h"
 #include "rgy_env.h"
+#if !(defined(_WIN32) || defined(_WIN64))
+#include <unistd.h>
+#endif
 
 int rgy_print_stderr(int log_level, const TCHAR *mes, void *handle_, bool disableColor) {
     int ret = 0;
@@ -75,6 +78,11 @@ int rgy_print_stderr(int log_level, const TCHAR *mes, void *handle_, bool disabl
             "\x1b[33m", //黄色
             "\x1b[31m", //赤
         };
+        if (!isatty(fileno(stderr))) { // ファイルやパイプへの出力には色を付けない
+            ret = _ftprintf(stderr, "%s", mes);
+            fflush(stderr);
+            return ret;
+        }
         ret = _ftprintf(stderr, "%s%s%s", LOG_COLOR[clamp(log_level, RGY_LOG_TRACE, RGY_LOG_ERROR) - RGY_LOG_TRACE], mes, LOG_COLOR[RGY_LOG_INFO - RGY_LOG_TRACE]);
 #endif //#if defined(_WIN32) || defined(_WIN64)
     }
@@ -281,13 +289,14 @@ void RGYLog::init(const TCHAR *pLogFile, const RGYParamLogLevel& log_level) {
             fprintf(stderr, "failed to open log file, log writing disabled.\n");
             pLogFile = nullptr;
         } else {
+            bool newHtml = false;
             if (check_ext(pLogFile, { ".html", ".htm" })) {
                 _fseeki64(fp, 0, SEEK_SET);
                 char buffer[1024] = { 0 };
                 size_t file_read = fread(buffer, 1, sizeof(buffer)-1, fp);
                 if (file_read == 0) {
                     m_bHtml = true;
-                    writeHtmlHeader();
+                    newHtml = true;
                 } else {
                     std::transform(buffer, buffer + file_read, buffer, [](char in) -> char {return (char)tolower(in); });
                     if (strstr(buffer, "doctype") && strstr(buffer, "html")) {
@@ -296,13 +305,16 @@ void RGYLog::init(const TCHAR *pLogFile, const RGYParamLogLevel& log_level) {
                 }
             }
             fclose(fp);
+            if (newHtml) {
+                writeHtmlHeader(); // Windowsでは同じファイルを二重に開けないので、閉じてから書き込む
+            }
         }
     }
 };
 
 void RGYLog::writeHtmlHeader() {
     FILE *fp = NULL;
-    if (_tfopen_s(&fp, m_pStrLog.c_str(), _T("wb"))) {
+    if (_tfopen_s(&fp, m_pStrLog.c_str(), _T("wb")) == 0 && fp != NULL) {
         std::wstring header =
             L"<!DOCTYPE html>\n"
             L"<html lang = \"ja\">\n"
