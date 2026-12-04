@@ -146,6 +146,10 @@ int wmain(int argc, wchar_t** argv) {
             check(api.stop(guard.first), "stop restarted control");
             setting(ini, L"TsreplaceOptions", L"--output forbidden.ts");
             check(!api.start(guard.first, (root / L"bad.ts").c_str(), FALSE, 0), "reserved endpoint rejected");
+            for (const auto options : {L"--service -12", L"--service 101abc", L"--service"}) {
+                setting(ini, L"TsreplaceOptions", options);
+                check(!api.start(guard.first, (root / L"bad.ts").c_str(), FALSE, 0), "invalid service rejected");
+            }
             setting(ini, L"TsreplaceOptions", L"");
             setting(ini, L"EncoderPath", L"missing.exe");
             check(!api.start(guard.first, (root / L"bad.ts").c_str(), FALSE, 0), "missing encoder rejected");

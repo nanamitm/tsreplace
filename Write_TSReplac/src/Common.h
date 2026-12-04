@@ -66,7 +66,7 @@ inline void parseTsOptions(const NativeString& options, bool useBuiltin, Builtin
             const auto& value = args[i + 1];
             size_t used = 0;
             long number = 0;
-            try { number = std::stol(value, &used, value.rfind(TSR_T("0x"), 0) == 0 ? 16 : 10); } catch (const std::exception&) {}
+            try { number = std::stol(value, &used, value.rfind(TSR_T("0x"), 0) == 0 || value.rfind(TSR_T("0X"), 0) == 0 ? 16 : 10); } catch (const std::exception&) {}
             if (number > 0 && number <= 65535)
                 builtin.service = used < value.size() ? -static_cast<int>(number) : static_cast<int>(number);
         }

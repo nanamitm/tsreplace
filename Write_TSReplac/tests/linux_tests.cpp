@@ -149,6 +149,7 @@ int main(int argc, char** argv) {
                 check(outputs.back().filename().native().size() == 255 && api.stop(first.id), "stop longest file name");
             }
             for (const auto& bad : {std::make_pair("TsreplaceOptions", "--output forbidden.ts"), std::make_pair("TsreplaceOptions", "--service '101"),
+                                    std::make_pair("TsreplaceOptions", "--service -12"), std::make_pair("TsreplaceOptions", "--service 101abc"),
                                     std::make_pair("EncoderPath", "missing"), std::make_pair("HostPath", "missing")}) {
                 set(bad.first, bad.second);
                 check(!api.begin(first.id, root / "bad.ts"), bad.second);
