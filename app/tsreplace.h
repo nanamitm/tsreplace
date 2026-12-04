@@ -141,6 +141,7 @@ public:
     AVCodecID getVidCodecID() const;
     AVRational getVidTimebase() const;
     int64_t getFirstKeyPts() const;
+    RGY_ERR readPackets();
     RGY_ERR fillPackets();
     RGY_ERR fixPacketTimestamps(AVPacket *pkt);
     std::tuple<RGY_ERR, int64_t, int64_t> getFrontPktPtsDts();
@@ -156,7 +157,7 @@ public:
 protected:
     void SetExtraData(AVCodecParameters *codecParam, const uint8_t *data, uint32_t size);
     RGY_ERR GetHeader();
-    void hevcMp42Annexb(AVPacket *pkt);
+    RGY_ERR hevcMp42Annexb(AVPacket *pkt);
     RGY_ERR initVideoBsfs();
     RGY_ERR initVideoParser();
 

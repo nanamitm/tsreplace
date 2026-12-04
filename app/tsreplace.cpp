@@ -216,19 +216,33 @@ TSReplaceVideo::~TSReplaceVideo() {
 
 }
 
-void TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
+RGY_ERR TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
     static const uint8_t SC[] = { 0, 0, 0, 1 };
+    m_hevcMp42AnnexbBuffer.clear();
     if (pkt == NULL) {
+        if (m_Demux.video.extradataSize < 23) {
+            AddMessage(RGY_LOG_ERROR, _T("hevcMp42Annexb: invalid extradata size %d.\n"), m_Demux.video.extradataSize);
+            return RGY_ERR_INVALID_BINARY;
+        }
         m_hevcMp42AnnexbBuffer.reserve(m_Demux.video.extradataSize + 128);
         const uint8_t *ptr = m_Demux.video.extradata;
         const uint8_t *ptr_fin = ptr + m_Demux.video.extradataSize;
         ptr += 21;
         m_Demux.video.hevcNaluLengthSize = ((*ptr) & 3) + 1; ptr++;
         const int numOfArrays = *ptr; ptr++;
-        for (int ia = 0; ia < numOfArrays; ia++) {
+        bool valid = true;
+        for (int ia = 0; valid && ia < numOfArrays; ia++) {
+            if (ptr_fin - ptr < 3) {
+                valid = false;
+                break;
+            }
             ptr++;
             const int count = readUB16(ptr); ptr += 2;
-            for (int i = (std::max)(1, count); i; i--) {
+            for (int i = count; i; i--) {
+                if (ptr_fin - ptr < 2 || ptr_fin - ptr - 2 < (int)readUB16(ptr)) {
+                    valid = false;
+                    break;
+                }
                 uint32_t size = readUB16(ptr); ptr += 2;
                 m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), SC, SC + 4);
                 m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), ptr, ptr + size); ptr += size;
@@ -258,6 +272,13 @@ void TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
             for (int i = 0; i < hevcNaluLengthSize; i++) {
                 size = (size << 8) | (*ptr); ptr++;
             }
+            if (size > (size_t)(ptr_fin - ptr)) {
+                AddMessage(RGY_LOG_ERROR, _T("hevcMp42Annexb: invalid NAL unit size %u (%d bytes left).\n"), size, (int)(ptr_fin - ptr));
+                return RGY_ERR_INVALID_BINARY;
+            }
+            if (size == 0) {
+                continue;
+            }
             const int nalu_type = ((*ptr) >> 1) & 0x3f;
             vps_exist |= nalu_type == NALU_HEVC_VPS;
             sps_exist |= nalu_type == NALU_HEVC_SPS;
@@ -286,6 +307,7 @@ void TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
         }
     }
     m_hevcMp42AnnexbBuffer.clear();
+    return RGY_ERR_NONE;
 }
 
 RGY_ERR TSReplaceVideo::initVideoBsfs() {
@@ -573,11 +595,12 @@ RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *i
         m_Demux.video.index = *streamIndexFound;
     }
     m_Demux.video.stream = m_Demux.format.formatCtx->streams[m_Demux.video.index];
+    const auto pixFmtName = av_get_pix_fmt_name((AVPixelFormat)m_Demux.video.stream->codecpar->format); // 不明ならnullptr
     AddMessage(RGY_LOG_INFO, _T("Opened video stream #%d (ID %d (0x%x)), %s, %dx%d (%s), stream time_base %d/%d.\n"),
         m_Demux.video.stream->index, m_Demux.video.stream->id, m_Demux.video.stream->id,
         char_to_tstring(avcodec_get_name(m_Demux.video.stream->codecpar->codec_id)).c_str(),
         m_Demux.video.stream->codecpar->width, m_Demux.video.stream->codecpar->height,
-        char_to_tstring(av_pix_fmt_desc_get((AVPixelFormat)m_Demux.video.stream->codecpar->format)->name).c_str(),
+        char_to_tstring(pixFmtName ? pixFmtName : "unknown").c_str(),
         m_Demux.video.stream->time_base.num, m_Demux.video.stream->time_base.den);
 
     //必要ならbitstream filterを初期化
@@ -629,7 +652,9 @@ RGY_ERR TSReplaceVideo::GetHeader() {
         }
 
         if (m_Demux.video.bUseHEVCmp42AnnexB) {
-            hevcMp42Annexb(nullptr);
+            if (auto err = hevcMp42Annexb(nullptr); err != RGY_ERR_NONE) {
+                return err;
+            }
         } else if (m_Demux.video.bsfcCtx && m_Demux.video.extradata[0] == 1) {
             if (m_Demux.video.extradataSize < m_Demux.video.bsfcCtx->par_out->extradata_size) {
                 m_Demux.video.extradata = (uint8_t *)av_realloc(m_Demux.video.extradata, m_Demux.video.bsfcCtx->par_out->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -645,12 +670,6 @@ RGY_ERR TSReplaceVideo::GetHeader() {
             //vc1FixHeader(lengthFix);
         }
         AddMessage(RGY_LOG_DEBUG, _T("GetHeader: %d bytes.\n"), m_Demux.video.extradataSize);
-        if (m_Demux.video.extradataSize == 0 && m_Demux.video.extradata != nullptr) {
-            av_free(m_Demux.video.extradata);
-            m_Demux.video.extradata = nullptr;
-            AddMessage(RGY_LOG_DEBUG, _T("Failed to get header: 0 byte."));
-            return RGY_ERR_MORE_DATA;
-        }
     }
     if (m_Demux.video.stream->codecpar->codec_id == AV_CODEC_ID_AV1
         && m_Demux.video.extradataSize > 0
@@ -682,7 +701,7 @@ RGY_ERR TSReplaceVideo::GetHeader() {
 }
 
 void TSReplaceVideo::SetExtraData(AVCodecParameters *codecParam, const uint8_t *data, uint32_t size) {
-    if (data == nullptr || size == 0)
+    if (data == nullptr) // sizeが0の場合は、変換前のヘッダを残さないように空にする
         return;
     if (codecParam->extradata)
         av_free(codecParam->extradata);
@@ -849,7 +868,9 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
                 }
             }
             if (m_Demux.video.bUseHEVCmp42AnnexB) {
-                hevcMp42Annexb(pkt.get());
+                if (hevcMp42Annexb(pkt.get()) != RGY_ERR_NONE) {
+                    return { 1, nullptr };
+                }
             }
 
             if (m_Demux.video.parserCtx) {
@@ -888,11 +909,6 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
                 av_packet_unref(pkt.get());
                 continue;
             } else if (!m_Demux.video.gotFirstKeyframe) {
-                if (pkt->flags & AV_PKT_FLAG_DISCARD) {
-                    //timestampが正常に設定されておらず、移乗動作の原因となるので、
-                    //AV_PKT_FLAG_DISCARDがついている最初のフレームは無視する
-                    continue;
-                }
                 //ここに入った場合は、必ず最初のキーフレーム
                 m_Demux.video.streamFirstKeyPts = (pkt->pts == AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 if (m_Demux.video.streamFirstKeyPts == AV_NOPTS_VALUE) {
@@ -934,7 +950,8 @@ RGY_ERR TSReplaceVideo::fixPacketTimestamps(AVPacket *pkt) {
     return RGY_ERR_NONE;
 }
 
-RGY_ERR TSReplaceVideo::fillPackets() {
+// m_packetsの末尾に、次の映像パケットを追加する
+RGY_ERR TSReplaceVideo::readPackets() {
     {
         auto [err, pkt] = getSample();
         if (err != RGY_ERR_NONE) {
@@ -964,9 +981,64 @@ RGY_ERR TSReplaceVideo::fillPackets() {
             }
         }
     }
+    return RGY_ERR_NONE;
+}
+
+RGY_ERR TSReplaceVideo::fillPackets() {
+    if (auto err = readPackets(); err != RGY_ERR_NONE) {
+        return err;
+    }
+    const bool firstPackets = m_lastDTS == AV_NOPTS_VALUE;
+    if (firstPackets && m_packets.front()->pts != AV_NOPTS_VALUE) {
+        // mkv等では、Bフレームによる並べ替えの分だけ、先頭のパケットにDTSがないので、後続のDTSから逆算する
+        static const size_t MAX_REORDER_PACKETS = 16;
+        while (m_packets.back()->dts == AV_NOPTS_VALUE && m_packets.size() <= MAX_REORDER_PACKETS) {
+            if (auto err = readPackets(); err == RGY_ERR_MORE_DATA) {
+                break;
+            } else if (err != RGY_ERR_NONE) {
+                return err;
+            }
+        }
+        for (size_t i = m_packets.size() - 1; i > 0; i--) {
+            auto pkt = m_packets[i - 1].get();
+            if (pkt->pts != AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE && m_packets[i]->dts != AV_NOPTS_VALUE) {
+                pkt->dts = std::min(pkt->pts, m_packets[i]->dts - std::max<int64_t>(pkt->duration, 1));
+            }
+        }
+    }
     for (auto& pkt : m_packets) {
         if (auto err = fixPacketTimestamps(pkt.get()); err != RGY_ERR_NONE) {
             return err;
+        }
+    }
+    if (firstPackets && (m_packets.front()->flags & AV_PKT_FLAG_DISCARD) != 0) {
+        // mp4の編集リストで先頭が非表示になっている場合、最初に表示するフレームを置換映像の起点とする
+        int64_t firstShownPts = AV_NOPTS_VALUE;
+        for (size_t i = 0; ; i++) {
+            if (i >= m_packets.size()) {
+                if (auto err = readPackets(); err == RGY_ERR_MORE_DATA) {
+                    break;
+                } else if (err != RGY_ERR_NONE) {
+                    return err;
+                }
+                for (size_t j = i; j < m_packets.size(); j++) {
+                    if (auto err = fixPacketTimestamps(m_packets[j].get()); err != RGY_ERR_NONE) {
+                        return err;
+                    }
+                }
+            }
+            const auto pkt = m_packets[i].get();
+            if (firstShownPts != AV_NOPTS_VALUE && pkt->dts >= firstShownPts) {
+                break; // これ以降のPTSは、必ずfirstShownPtsより後になる
+            }
+            if ((pkt->flags & AV_PKT_FLAG_DISCARD) == 0 && (firstShownPts == AV_NOPTS_VALUE || pkt->pts < firstShownPts)) {
+                firstShownPts = pkt->pts;
+            }
+        }
+        if (firstShownPts != AV_NOPTS_VALUE) {
+            AddMessage(RGY_LOG_DEBUG, _T("first shown frame: timestamp %lld, first key frame: timestamp %lld.\n"),
+                (long long int)firstShownPts, (long long int)m_Demux.video.streamFirstKeyPts);
+            m_Demux.video.streamFirstKeyPts = firstShownPts;
         }
     }
     return RGY_ERR_NONE;
