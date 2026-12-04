@@ -1708,6 +1708,30 @@ uint8_t TSReplace::getvideoDecCtrlEncodeFormat(const int height) {
     }
 }
 
+// PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成するので、空いているPIDを探す
+void TSReplace::updatePcrPID() {
+    const auto service = m_demuxer->service();
+    if (!service) {
+        return;
+    }
+    if (service->pidPcr != service->vid.stream.pid) {
+        m_pcrPIDReplace = 0;
+        return;
+    }
+    if (m_pcrPIDReplace && !m_demuxer->isPIDExists(m_pcrPIDReplace)) {
+        return;
+    }
+    m_pcrPIDReplace = 0;
+    const auto pcr_pid_high = std::max((service->vid.stream.pid & 0xff00), 0x0100);
+    for (auto pcr_pid = pcr_pid_high + 0xff; pcr_pid > pcr_pid_high; pcr_pid--) {
+        if (!m_demuxer->isPIDExists(pcr_pid)) {
+            m_pcrPIDReplace = pcr_pid;
+            AddMessage(RGY_LOG_INFO, _T("pcr pid 0x%04x (%d) -> 0x%04x (%d).\n"), service->pidPcr, service->pidPcr, m_pcrPIDReplace, m_pcrPIDReplace);
+            break;
+        }
+    }
+}
+
 RGY_ERR TSReplace::writeReplacedPCR(const uint64_t pcr) {
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
@@ -2165,18 +2189,7 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     m_vidPIDReplace = service->vid.stream.pid;
     AddMessage(RGY_LOG_INFO, _T("Target service ID %d, replace vid pid: 0x%04x (%d).\n"), service->programNumber, m_vidPIDReplace, m_vidPIDReplace);
 
-    if (service->pidPcr == service->vid.stream.pid) {
-        // PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成する
-        // 空いているPIDを探す
-        auto pcr_pid_high = std::max((service->vid.stream.pid & 0xff00), 0x0100);
-        for (auto pcr_pid = pcr_pid_high + 0xff; pcr_pid > pcr_pid_high; pcr_pid--) {
-            if (!m_demuxer->isPIDExists(pcr_pid)) {
-                m_pcrPIDReplace = pcr_pid;
-                AddMessage(RGY_LOG_INFO, _T("pcr pid 0x%04x (%d) -> 0x%04x (%d).\n"), service->pidPcr, service->pidPcr, m_pcrPIDReplace, m_pcrPIDReplace);
-                break;
-            }
-        }
-    }
+    updatePcrPID();
 
     // 映像の先頭の時刻を検出
     AddMessage(RGY_LOG_DEBUG, _T("Start input ts preanalysis.\n"));
@@ -2491,6 +2504,9 @@ RGY_ERR TSReplace::restruct() {
             if (err != RGY_ERR_NONE) {
                 return err;
             }
+            if (ret.type == RGYTSPacketType::PMT) {
+                updatePcrPID(); // PCRのPIDは途中で変わることがある
+            }
 
             // Cutting中に出力開始点を超えたかどうかを判定する
             if (ret.pts != TIMESTAMP_INVALID_VALUE) {
@@ -2631,11 +2647,7 @@ RGY_ERR TSReplace::restruct() {
                                 return err;
                             }
                         }
-                        if (m_pcrPIDReplace) {
-                            if (!isCutTimestamp(ret.pcr)) {
-                                writeReplacedPCR(mapToOutput(ret.pcr));
-                            }
-                        } else if (!isCutTimestamp(pcr)) {
+                        if (!isCutTimestamp(pcr)) {
                             if (cutMode()) {
                                 auto *packet = tspkt->packet.data();
                                 const auto pcrBase = tsPacketReadPCRBase(packet);

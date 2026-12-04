@@ -263,6 +263,7 @@ protected:
     RGY_ERR writePacket(RGYTSPacket *pkt);
     RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool truncateTail);
     RGY_ERR flushHeldADTSPES(bool truncateTail = false);
+    void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
     RGY_ERR writeReplacedPAT(const RGYTS_PAT *pat);
     RGY_ERR writeReplacedPMT(const RGYTSDemuxResult& result);
