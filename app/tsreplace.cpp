@@ -3179,7 +3179,7 @@ int _tmain(const int argc, const TCHAR **argv) {
     //log-levelの取得
     RGYParamLogLevel loglevel(RGY_LOG_INFO);
     for (int iarg = 1; iarg < argc - 1; iarg++) {
-        if (tstring(argv[iarg]) == _T("--encoder")) { // --encoder以降はエンコーダのオプション
+        if (tstring(argv[iarg]) == _T("--encoder") || tstring(argv[iarg]) == _T("-e")) { // --encoder以降はエンコーダのオプション
             break;
         }
         if (tstring(argv[iarg]) == _T("--log-level")) {
@@ -3193,7 +3193,7 @@ int _tmain(const int argc, const TCHAR **argv) {
         if (argv[i] == nullptr) {
             continue;
         }
-        if (tstring(argv[i]) == _T("--encoder")) { // --encoder以降はエンコーダのオプション
+        if (tstring(argv[i]) == _T("--encoder") || tstring(argv[i]) == _T("-e")) { // --encoder以降はエンコーダのオプション
             break;
         }
         const TCHAR *option_name = nullptr;
