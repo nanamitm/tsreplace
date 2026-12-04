@@ -643,12 +643,6 @@ RGY_ERR TSReplaceVideo::GetHeader() {
             //vc1FixHeader(lengthFix);
         }
         AddMessage(RGY_LOG_DEBUG, _T("GetHeader: %d bytes.\n"), m_Demux.video.extradataSize);
-        if (m_Demux.video.extradataSize == 0 && m_Demux.video.extradata != nullptr) {
-            av_free(m_Demux.video.extradata);
-            m_Demux.video.extradata = nullptr;
-            AddMessage(RGY_LOG_DEBUG, _T("Failed to get header: 0 byte."));
-            return RGY_ERR_MORE_DATA;
-        }
     }
     if (m_Demux.video.stream->codecpar->codec_id == AV_CODEC_ID_AV1
         && m_Demux.video.extradataSize > 0
@@ -680,7 +674,7 @@ RGY_ERR TSReplaceVideo::GetHeader() {
 }
 
 void TSReplaceVideo::SetExtraData(AVCodecParameters *codecParam, const uint8_t *data, uint32_t size) {
-    if (data == nullptr || size == 0)
+    if (data == nullptr) // sizeが0の場合は、変換前のヘッダを残さないように空にする
         return;
     if (codecParam->extradata)
         av_free(codecParam->extradata);
