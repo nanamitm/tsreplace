@@ -203,6 +203,7 @@ TSReplaceVideo::TSReplaceVideo(std::shared_ptr<RGYLog> log) :
     m_hevcMp42AnnexbBuffer(),
     m_packets(),
     m_firstPTSFrame(TIMESTAMP_INVALID_VALUE),
+    m_lastDTS(AV_NOPTS_VALUE),
     m_firstPTSVideoAudioStreams(TIMESTAMP_INVALID_VALUE),
     m_inputQueue(nullptr) {
 
@@ -913,6 +914,23 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
     return { AVERROR_EOF, nullptr };
 }
 
+RGY_ERR TSReplaceVideo::fixPacketTimestamps(AVPacket *pkt) {
+    if (pkt->pts == AV_NOPTS_VALUE && m_lastDTS == AV_NOPTS_VALUE) {
+        AddMessage(RGY_LOG_ERROR, _T("Replace video has no timestamps, please use a container with timestamps (mp4, mkv, ts, etc.).\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+    if (pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE) {
+        pkt->dts = m_lastDTS + 1;
+    }
+    if (pkt->pts == AV_NOPTS_VALUE) {
+        pkt->pts = pkt->dts;
+    } else if (pkt->dts == AV_NOPTS_VALUE) {
+        pkt->dts = pkt->pts;
+    }
+    m_lastDTS = pkt->dts;
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR TSReplaceVideo::fillPackets() {
     {
         auto [err, pkt] = getSample();
@@ -941,6 +959,11 @@ RGY_ERR TSReplaceVideo::fillPackets() {
             } else {
                 m_packets.push_back(std::move(pkt2));
             }
+        }
+    }
+    for (auto& pkt : m_packets) {
+        if (auto err = fixPacketTimestamps(pkt.get()); err != RGY_ERR_NONE) {
+            return err;
         }
     }
     return RGY_ERR_NONE;

@@ -142,6 +142,7 @@ public:
     AVRational getVidTimebase() const;
     int64_t getFirstKeyPts() const;
     RGY_ERR fillPackets();
+    RGY_ERR fixPacketTimestamps(AVPacket *pkt);
     std::tuple<RGY_ERR, int64_t, int64_t> getFrontPktPtsDts();
     std::tuple<RGY_ERR, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> getFrontPktAndPop();
 
@@ -192,6 +193,7 @@ protected:
     std::vector<uint8_t> m_hevcMp42AnnexbBuffer;       //HEVCのmp4->AnnexB簡易変換用バッファ;
     std::deque<std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> m_packets;
     int64_t m_firstPTSFrame;              //最初のフレームのpts
+    int64_t m_lastDTS; // 直前の映像パケットのDTS
     int64_t m_firstPTSVideoAudioStreams;  //全ストリームの最初のpts
     RGYQueueBuffer *m_inputQueue;
 };
