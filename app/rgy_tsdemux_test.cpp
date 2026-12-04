@@ -86,10 +86,11 @@ static bool testInitialSync() {
     return true;
 }
 
-static std::vector<uint8_t> makeSection(uint8_t tableId, int id, int version, const std::vector<uint8_t>& body) {
+static std::vector<uint8_t> makeSection(uint8_t tableId, int id, int version, const std::vector<uint8_t>& body,
+    uint8_t number = 0, uint8_t last = 0) {
     const int length = static_cast<int>(body.size()) + 9;
     std::vector<uint8_t> section = { tableId, static_cast<uint8_t>(0xb0 | (length >> 8)), static_cast<uint8_t>(length),
-        static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id), static_cast<uint8_t>(0xc1 | (version << 1)), 0, 0 };
+        static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id), static_cast<uint8_t>(0xc1 | (version << 1)), number, last };
     section.insert(section.end(), body.begin(), body.end());
     const auto crc = calc_crc32(section.data(), static_cast<int>(section.size()));
     for (int shift = 24; shift >= 0; shift -= 8) section.push_back(static_cast<uint8_t>(crc >> shift));
@@ -175,7 +176,200 @@ static bool testUnusablePAT() {
     return true;
 }
 
+static bool testPMTProgramNumber() {
+    RGYTSDemuxer d;
+    d.init(nullptr, 102);
+    auto pat = makePAT(0, {{0x1f0, 102}});
+    auto wrong = makePMT(0x1f0, 101, 0x111);
+    d.parse(&pat);
+    d.parse(&wrong);
+    if (d.service()) return false;
+    auto correct = makePMT(0x1f0, 102, 0x121);
+    correct.header.Counter = 1;
+    d.parse(&correct);
+    if (!d.service() || d.service()->programNumber != 102) return false;
+    wrong.header.Counter = 2;
+    auto result = d.parse(&wrong);
+    return d.service()->programNumber == 102 && d.service()->vid.stream.pid == 0x121
+        && std::get<1>(result).psi && read16(std::get<1>(result).psi->data + 3) == 102;
+}
+
+// Services may share a PMT PID. Each PMT must reach the service it describes.
+static bool testSharedPMTPid() {
+    for (const int target : {101, 102}) {
+        RGYTSDemuxer d;
+        d.init(nullptr, target);
+        auto pat = makePAT(0, {{0x1f0, 101}, {0x1f0, 102}});
+        d.parse(&pat);
+        for (int i = 0; i < 4; i++) {
+            auto first = makePMT(0x1f0, 101, 0x111);
+            auto second = makePMT(0x1f0, 102, 0x121);
+            first.header.Counter = (2 * i) & 15;
+            second.header.Counter = (2 * i + 1) & 15;
+            for (auto *pmt : {&first, &second}) {
+                const auto result = d.parse(pmt);
+                const auto& psi = std::get<1>(result).psi;
+                const int number = read16(pmt->packet.data() + 8);
+                if (std::get<1>(result).programNumber != number || !psi || read16(psi->data + 3) != number) {
+                    std::fprintf(stderr, "Shared PMT PID: PMT for %d reported as %d\n", number, std::get<1>(result).programNumber);
+                    return false;
+                }
+            }
+            const auto service = d.service();
+            const int expectedVideo = target == 101 ? 0x111 : 0x121;
+            if (!service || service->programNumber != target || service->vid.stream.pid != expectedVideo) {
+                std::fprintf(stderr, "Shared PMT PID: target %d selected service %d, video 0x%x\n",
+                    target, service ? service->programNumber : -1, service ? service->vid.stream.pid : -1);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool testMalformedPMT() {
+    const std::vector<std::vector<uint8_t>> invalidBodies = {
+        {0xe1, 0x22, 0xf4, 0x00}, // program_info_length exceeds the section
+        {0xe1, 0x22, 0xf0, 0x00, 0x02, 0xe1, 0x12, 0xf0, 0x02},
+        {0xe1, 0x22, 0xf0, 0x00, 0x02, 0xe1, 0x12, 0xf0, 0x02, 0x52, 0x01},
+    };
+    for (const auto& body : invalidBodies) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, 101);
+        const auto pat = makePAT(0, {{0x1f0, 101}});
+        const auto bad = makePSIPacket(0x1f0, 0, makeSection(2, 101, 1, body));
+        demuxer.parse(&pat);
+        if (std::get<1>(demuxer.parse(&bad)).psi || demuxer.service()) return false;
+        auto good = makePMT(0x1f0, 101, 0x111);
+        good.header.Counter = 1;
+        demuxer.parse(&good);
+        auto update = bad;
+        update.header.Counter = 2;
+        auto result = demuxer.parse(&update);
+        const auto& cached = std::get<1>(result).psi;
+        const auto service = demuxer.service();
+        if (!service || service->pidPcr != 0x101 || service->vid.stream.pid != 0x111
+            || !cached || cached->version_number != 0x20) return false;
+    }
+    return true;
+}
+
+static bool testMultiSectionPAT() {
+    for (const int selection : {101, -1}) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, selection);
+        auto old = makePAT(0, {{0x1f0, 101}});
+        auto pmt = makePMT(0x1f0, 101, 0x111);
+        demuxer.parse(&old);
+        demuxer.parse(&pmt);
+
+        auto first = makeSection(0, 1, 1, {0, 101, 0xe1, 0xf0}, 0, 1);
+        auto second = makeSection(0, 1, 1, {0, 102, 0xe1, 0xf1}, 1, 1);
+        auto laterSection = makePSIPacket(0, 1, second);
+        demuxer.parse(&laterSection);
+        if (!demuxer.pat() || demuxer.pat()->version_number != 0x20
+            || !demuxer.isSelectedServiceFound()) return false;
+        auto earlierSection = makePSIPacket(0, 2, first);
+        demuxer.parse(&earlierSection);
+        if (demuxer.pat()->version_number != 0x21 || demuxer.pat()->pmt.size() != 2
+            || demuxer.selectServiceID()->program_number != 101) return false;
+        auto other = makePMT(0x1f1, 102, 0x121);
+        demuxer.parse(&other);
+        if (!demuxer.service() || demuxer.service()->programNumber != 101) return false;
+
+        RGYTSDemuxer combined;
+        combined.init(nullptr, -2);
+        first.insert(first.end(), second.begin(), second.end());
+        auto onePacket = makePSIPacket(0, 0, first);
+        combined.parse(&onePacket);
+        if (!combined.isSelectedServiceFound() || combined.selectServiceID()->program_number != 102) return false;
+    }
+    // A payload-unit start can finish one section before starting the next.
+    std::vector<uint8_t> entries;
+    for (uint8_t service = 1; service <= 43; ++service) {
+        entries.insert(entries.end(), {0, service, 0xe1, service});
+    }
+    auto longSection = makeSection(0, 1, 0, entries, 0, 1);
+    auto shortSection = makeSection(0, 1, 0, {0, 44, 0xe1, 44}, 1, 1);
+    auto start = makePSIPacket(0, 0, longSection);
+    auto end = makePSIPacket(0, 1, shortSection);
+    end.packet.insert(end.packet.begin() + 5, longSection.back());
+    end.packet[4] = 1;
+    end.packet.resize(188);
+    RGYTSDemuxer fragmented;
+    fragmented.init(nullptr, -44);
+    fragmented.parse(&start);
+    if (fragmented.pat()) return false;
+    fragmented.parse(&end);
+    if (!fragmented.isSelectedServiceFound() || fragmented.selectServiceID()->program_number != 44) return false;
+    return true;
+}
+
+static bool testPESPayloadStart() {
+    RGYTSDemuxer demuxer;
+    demuxer.init(nullptr, 101);
+    const auto pat = makePAT(0, {{0x1f0, 101}});
+    const auto pmt = makePMT(0x1f0, 101, 0x111);
+    demuxer.parse(&pat);
+    demuxer.parse(&pmt);
+    RGYTSPacketSplitter splitter;
+    splitter.init(nullptr);
+    auto ts = makePackets(188, 1);
+    const uint8_t header[] = {0x47, 0x41, 0x11, 0x30, 20, 2, 14};
+    const uint8_t pes[] = {0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1};
+    std::copy(std::begin(header), std::end(header), ts.begin());
+    std::copy(std::begin(pes), std::end(pes), ts.begin() + 7); // private adaptation data
+    std::copy(std::begin(pes), std::end(pes), ts.begin() + 25);
+    ts[25 + 12] = 1; // the real PTS is 128, the private data encodes zero
+    for (const auto expected : {int64_t(128), TIMESTAMP_INVALID_VALUE, TIMESTAMP_INVALID_VALUE}) {
+        auto [err, packets] = splitter.split(ts.data(), ts.size());
+        if (err != RGY_ERR_NONE || packets.size() != 1) return false;
+        const auto result = demuxer.parse(packets[0].get());
+        if (std::get<1>(result).pts != expected) return false;
+        if (expected == 128) ts[25 + 8] = 4; // PTS does not fit inside the optional header
+        else { ts[25 + 8] = 5; ts[25] = 0xff; } // no start code at the payload boundary
+    }
+    return true;
+}
+
+static bool testSyncAfterLongInvalidInput() {
+    for (const int unitSize : {188, 192, 204}) {
+        RGYTSPacketSplitter splitter;
+        splitter.init(nullptr);
+        auto packets = makePackets(unitSize, 80);
+        std::vector<uint8_t> invalid(64 * 1024, 0);
+        size_t received = 0;
+        for (int i = 0; i < 128; ++i) {
+            auto [err, out] = splitter.split(invalid.data(), invalid.size());
+            received += invalid.size();
+            if (err != RGY_ERR_NONE || !out.empty() || received - splitter.pos() > 32 * 204) return false;
+        }
+        // Start the first real packet in the tail of one input block, then finish it in the next.
+        constexpr size_t prefix = 70;
+        auto [firstErr, first] = splitter.split(packets.data(), prefix);
+        if (firstErr != RGY_ERR_NONE || !first.empty()) return false;
+        auto [err, rest] = splitter.split(packets.data() + prefix, packets.size() - prefix);
+        if (err != RGY_ERR_NONE || rest.size() != 80 || splitter.pos() != int64_t(received + packets.size())) {
+            std::fprintf(stderr, "After invalid input: width %d, recovered %zu packets, position %lld\n",
+                unitSize, rest.size(), static_cast<long long>(splitter.pos()));
+            return false;
+        }
+        for (size_t i = 0; i < rest.size(); ++i) {
+            const auto& bytes = rest[i]->packet;
+            if (bytes.size() != size_t(unitSize)
+                || !std::equal(bytes.begin(), bytes.end(), packets.begin() + i * unitSize)) return false;
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!testSyncAfterLongInvalidInput()) { std::fprintf(stderr, "Sync buffer grew or failed to recover\n"); return 1; }
+    if (!testPESPayloadStart()) { std::fprintf(stderr, "Invalid PES timestamp selection\n"); return 1; }
+    if (!testMultiSectionPAT()) { std::fprintf(stderr, "Multi-section PAT selection failed\n"); return 1; }
+    if (!testMalformedPMT()) { std::fprintf(stderr, "Malformed PMT replaced valid state\n"); return 1; }
+    if (!testPMTProgramNumber()) { std::fprintf(stderr, "PMT service mismatch\n"); return 1; }
+    if (!testSharedPMTPid()) { std::fprintf(stderr, "Shared PMT PID selected the wrong service\n"); return 1; }
     if (!testUnusablePAT()) return 1;
     if (!testTargetServiceChange()) return 1;
     if (!testInitialSync()) return 1;

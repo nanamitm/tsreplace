@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <cstdarg>
+#include <optional>
 #include "rgy_tsutil.h"
 #include "rgy_tsstruct.h"
 #include "rgy_err.h"
@@ -141,18 +142,20 @@ public:
     bool isPIDExists(const int pid) const;
 protected:
     void checkPMTList();
-    RGYTSDemuxProgram *selectProgramFromPMTPID(const int pmt_pid);
+    RGYTSDemuxProgram *selectProgramFromPMTPID(const int pmt_pid, const int program_number);
     RGYTSDemuxProgram *selectProgramFromPID(const int pid);
     const RGYTS_PMT_PID *selectServiceID(const int serviceID);
     int parsePSI(RGYTS_PSI *psi, const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
     std::unique_ptr<RGYTS_PAT> parsePAT(const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
 
+    std::unique_ptr<RGYTS_PAT> parsePATSection(const uint8_t *data, int size);
+
     void parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter);
-    void parsePMT(RGYTSDemuxProgram *program);
+    bool parsePMT(RGYTSDemuxProgram *program);
     int64_t parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet);
     int64_t packetPTS(const uint8_t *packet);
     int64_t parsePESPTS(const uint8_t *ptr);
-    RGYTSPESHeader parsePESHeader(const std::vector<uint8_t>& pkt);
+    RGYTSPESHeader parsePESHeader(const RGYTSPacket& pkt);
 
     void AddMessage(RGYLogLevel log_level, const tstring &str) {
         if (m_log == nullptr || log_level < m_log->getLogLevel(RGY_LOGT_IN)) {
@@ -190,6 +193,11 @@ protected:
     std::shared_ptr<RGYLog> m_log;
     std::unique_ptr<RGYTS_PAT> m_pat;
     RGYTS_PSI m_patPsi; // PAT抽出用領域
+    struct {
+        int tsid = -1;
+        int version = -1;
+        std::vector<std::optional<std::vector<RGYTS_PMT_PID>>> sections;
+    } m_patAssembly;
     std::vector<std::unique_ptr<RGYTSDemuxProgram>> m_programs;
     std::unique_ptr<RGYTSDemuxProgram> m_retiredProgram; // PATから消えた対象サービス (次の対象が決まるまで保持する)
     RGYService *m_targetService;
