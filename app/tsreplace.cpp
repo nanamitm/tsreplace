@@ -1203,6 +1203,18 @@ RGY_ERR TSReplace::close() {
     } else if (m_encoder) {
         m_encoder->stdInFpClose();
     }
+    if (m_encoder) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (m_encoder->processAlive() || !m_encoderSendDone || !m_encoderOutDone || !m_encoderErrDone) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                AddMessage(RGY_LOG_ERROR, _T("Encoder did not stop within 5 seconds; terminating its processes.\n"));
+                m_encoder->terminate();
+                sts = RGY_ERR_RUN_PROCESS;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    }
     if (m_encThreadOut.joinable()) {
         AddMessage(RGY_LOG_DEBUG, _T("Finish thread for encoder stdout.\n"));
         m_encThreadOut.join();
@@ -1236,7 +1248,8 @@ RGY_ERR TSReplace::close() {
     m_queueInputReplace.reset();
 
     if (m_encoder) {
-        sts = (RGY_ERR)m_encoder->waitAndGetExitCode();
+        const auto encoderStatus = (RGY_ERR)m_encoder->waitAndGetExitCode();
+        if (sts == RGY_ERR_NONE) sts = encoderStatus;
         m_encoder->close();
         AddMessage(RGY_LOG_DEBUG, _T("Close Encoder.\n"));
         m_encoder.reset();
@@ -2670,6 +2683,7 @@ RGY_ERR TSReplace::initEncoder() {
     m_encQueueOut = std::make_unique<RGYQueueBuffer>();
 
     // エンコーダーに転送するスレッドを起動
+    m_encoderSendDone = false;
     m_threadSendEncoder = std::make_unique<std::thread>([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to send input ts to encoder.\n"));
         std::vector<uint8_t> readBuffer(1 * 1024 * 1024);
@@ -2688,8 +2702,10 @@ RGY_ERR TSReplace::initEncoder() {
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder input EOF.\n"));
         m_encoder->stdInFpClose();
+        m_encoderSendDone = true;
     });
 
+    m_encoderOutDone = false;
     m_encThreadOut = std::thread([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to receive encoded data from encoder.\n"));
         std::vector<uint8_t> buffer;
@@ -2706,8 +2722,10 @@ RGY_ERR TSReplace::initEncoder() {
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder stdout EOF.\n"));
         m_encQueueOut->setEOF();
+        m_encoderOutDone = true;
     });
 
+    m_encoderErrDone = false;
     m_encThreadErr = std::thread([&]() {
         AddMessage(RGY_LOG_DEBUG, _T("Start thread to receive messages from encoder.\n"));
         std::vector<uint8_t> buffer;
@@ -2725,6 +2743,7 @@ RGY_ERR TSReplace::initEncoder() {
             buffer.clear();
         }
         AddMessage(RGY_LOG_DEBUG, _T("Reached encoder stderr EOF.\n"));
+        m_encoderErrDone = true;
     });
 
     AddMessage(RGY_LOG_DEBUG, _T("Create demuxer to demux data from encoder.\n"));

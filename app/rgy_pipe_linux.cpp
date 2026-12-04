@@ -104,6 +104,7 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
 
     if (m_phandle == 0) {
         //子プロセス
+        if (setpgid(0, 0) != 0) _exit(127);
         signal(SIGPIPE, SIG_DFL); // 無視する設定はexec後も引き継がれるので、元に戻す
         if (m_pipe.stdIn.mode) {
             ::close(m_pipe.stdIn.h_write);
@@ -121,6 +122,8 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
         _exit(127); // 親プロセスから複製されたstdioバッファを出力しない
     }
     //親プロセス
+    // execとの競合時(EACCES)には、子側で既にプロセスグループを作成済み。
+    setpgid(m_phandle, m_phandle);
     if (m_pipe.stdIn.mode) {
         ::close(m_pipe.stdIn.h_read);
         m_pipe.stdIn.h_read = 0;
@@ -367,6 +370,13 @@ int RGYPipeProcessLinux::wait(uint32_t timeout) {
 
 int RGYPipeProcessLinux::pid() const {
     return (int)m_phandle;
+}
+
+void RGYPipeProcessLinux::terminate() {
+    if (m_phandle > 0) {
+        // 子孫が標準入出力のパイプを引き継いでいても、まとめて終了する。
+        if (kill(-m_phandle, SIGKILL) != 0 && !m_exited) kill(m_phandle, SIGKILL);
+    }
 }
 
 #endif //#if !(defined(_WIN32) || defined(_WIN64))

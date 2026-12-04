@@ -37,7 +37,8 @@
 
 RGYPipeProcessWin::RGYPipeProcessWin() :
     RGYPipeProcess(),
-    m_pi() {
+    m_pi(),
+    m_job(nullptr) {
 }
 
 RGYPipeProcessWin::~RGYPipeProcessWin() {
@@ -90,7 +91,14 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
     memset(&m_pi, 0, sizeof(PROCESS_INFORMATION));
     si.cb = sizeof(STARTUPINFO);
 
-    startPipes();
+    if (startPipes()) return 1;
+    // 子孫プロセスがパイプを保持していても、終了要求でまとめて回収できるようにする。
+    m_job = CreateJobObject(nullptr, nullptr);
+    if (!m_job) return 1;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(m_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return 1;
+    flag |= CREATE_SUSPENDED;
 
     if (m_pipe.stdOut.mode)
         si.hStdOutput = m_pipe.stdOut.h_write;
@@ -109,6 +117,11 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
         flag |= CREATE_NO_WINDOW;
 
     int ret = (CreateProcess(NULL, (TCHAR *)cmd_line.c_str(), NULL, NULL, Inherit, flag, NULL, exedir, &si, &m_pi)) ? 0 : 1;
+    if (!ret && (!AssignProcessToJobObject(m_job, m_pi.hProcess) || ResumeThread(m_pi.hThread) == static_cast<DWORD>(-1))) {
+        TerminateProcess(m_pi.hProcess, 1);
+        WaitForSingleObject(m_pi.hProcess, INFINITE);
+        ret = 1;
+    }
     m_phandle = m_pi.hProcess;
     if (m_pipe.stdOut.mode) {
         CloseHandle(m_pipe.stdOut.h_write);
@@ -330,6 +343,10 @@ const PROCESS_INFORMATION& RGYPipeProcessWin::getProcessInfo() {
 }
 
 void RGYPipeProcessWin::close() {
+    if (m_job) {
+        CloseHandle(m_job);
+        m_job = nullptr;
+    }
     if (m_pipe.stdIn.mode & PIPE_MODE_ENABLE_FP) {
         stdInFpClose();
     }
@@ -380,6 +397,14 @@ int RGYPipeProcessWin::pid() const {
 
 bool RGYPipeProcessWin::processAlive() {
     return WAIT_TIMEOUT == WaitForSingleObject(m_phandle, 0);
+}
+
+void RGYPipeProcessWin::terminate() {
+    if (m_job) {
+        TerminateJobObject(m_job, 1);
+    } else if (m_phandle) {
+        TerminateProcess(m_phandle, 1);
+    }
 }
 
 

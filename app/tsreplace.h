@@ -407,6 +407,9 @@ protected:
     std::unique_ptr<RGYPipeProcess> m_encoder; // エンコーダプロセス
     std::thread m_encThreadOut; // エンコーダからの標準出力を読み取り m_videoReplace に転送するスレッド
     std::thread m_encThreadErr; // エンコーダからの標準エラー出力を読み取るスレッド
+    std::atomic<bool> m_encoderSendDone{true};
+    std::atomic<bool> m_encoderOutDone{true};
+    std::atomic<bool> m_encoderErrDone{true};
     std::unique_ptr<RGYQueueBuffer> m_encQueueOut; // エンコーダ → m_videoReplace への転送用
 
     // 置換遅延関連

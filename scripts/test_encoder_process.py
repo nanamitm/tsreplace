@@ -15,9 +15,13 @@ TIMEOUT = 60
 
 # 用意した映像を出力する模擬エンコーダー。引数は、動作・出力する映像・記録先・確認用の引数。
 FAKE_ENCODER = r'''
-import json, os, shutil, sys, threading
+import json, os, shutil, subprocess, sys, threading, time
 mode, video, report, *rest = sys.argv[1:]
-result = {"args": rest}
+result = {"args": rest, "pid": os.getpid()}
+if mode in ("blocked", "orphan"):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                             stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+    result["child"] = child.pid
 if sys.platform == "linux":
     parent = os.getppid()
     states = []
@@ -37,13 +41,17 @@ def drain():
     while sys.stdin.buffer.read(1 << 20):
         pass
 reader = threading.Thread(target=drain)
-if mode == "normal":
+if mode in ("normal", "delayed"):
     reader.start()
 with open(video, "rb") as f:
     shutil.copyfileobj(f, sys.stdout.buffer)
 sys.stdout.buffer.flush()
-if mode == "normal":
+if mode in ("normal", "delayed"):
     reader.join()
+if mode == "delayed":
+    time.sleep(0.2)
+if mode == "blocked":
+    child.wait()
 os._exit(3 if mode == "crash" else 0)
 '''
 
@@ -71,7 +79,7 @@ class Tester:
     def audio_payloads(path):
         return [p[4:] for p in Output(path.read_bytes()).packets if pid(p) == AUDIO and p[3] & 0x10]
 
-    def encode(self, mode, video, *options, args=(), option="--encoder", encoder=None, output=None, **kwargs):
+    def encode(self, mode, video, *options, args=(), option="--encoder", encoder=None, output=None, wait_timeout=TIMEOUT, **kwargs):
         self.output.unlink(missing_ok=True)
         self.report.unlink(missing_ok=True)
         command = [self.exe, "-i", self.input, "-o", output or self.output, *options, option,
@@ -81,7 +89,7 @@ class Tester:
         if output == "-":
             process.stdout.read(100000)
             process.stdout.close()
-        return self.wait(process)
+        return self.wait(process, wait_timeout)
 
     def wait(self, process, timeout=TIMEOUT):
         try:
@@ -118,6 +126,46 @@ class Tester:
 
     def test_missing_encoder(self):
         assert self.encode("normal", self.video, encoder=[self.root / "missing"]) not in (0, -13)
+
+    def test_blocked_encoder_stop(self):
+        """入力を読まないエンコーダーと、そのパイプを保持する子孫も期限内に回収する。"""
+        for mode in ("blocked", "orphan"):
+            self.check_blocked_encoder_stop(mode)
+
+    def check_blocked_encoder_stop(self, mode):
+        first = Output(self.input.read_bytes()).video()[0][0]
+        cut = self.root / "blocked-tail.txt"
+        cut.write_text(f"# tsreplace-cut-v2\ntimebase=90000\ncut {first + 3 * 90000} -1\n")
+        if mode == "blocked":
+            assert self.encode("delayed", self.video, "--cut-list", cut) == 0
+        try:
+            assert self.encode(mode, self.video, "--cut-list", cut, wait_timeout=15) != 0
+            assert "Encoder did not stop within 5 seconds" in (self.root / "log.txt").read_text(errors="replace")
+            child = json.loads(self.report.read_text())["child"]
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+                kernel.OpenProcess.restype = wintypes.HANDLE
+                kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+                handle = kernel.OpenProcess(0x100000, False, child)
+                if handle:
+                    try:
+                        assert kernel.WaitForSingleObject(handle, 1000) == 0, "子孫プロセスが残っています"
+                    finally:
+                        kernel.CloseHandle(handle)
+            else:
+                status = Path(f"/proc/{child}/stat")
+                assert not status.exists() or status.read_text().rsplit(")", 1)[1].split()[0] == "Z", "子孫プロセスが残っています"
+        finally:
+            if os.name != "nt" and self.report.exists():
+                import signal
+                try:
+                    os.killpg(json.loads(self.report.read_text())["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_live_input_stop(self):
         """入力パイプが開いたままでも、置換映像のEOFで終了できる。"""

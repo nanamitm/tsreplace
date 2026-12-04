@@ -112,6 +112,7 @@ public:
     virtual int run(const std::vector<tstring>& args, const TCHAR *exedir, uint32_t priority, bool hidden, bool minimized) = 0;
     virtual void close() = 0;
     virtual bool processAlive() = 0;
+    virtual void terminate() = 0;
     virtual std::string getOutput() = 0;
     virtual int stdInClose() = 0;
     virtual int stdInWrite(const void *data, const size_t dataSize) = 0;
@@ -146,6 +147,7 @@ public:
     virtual int run(const std::vector<tstring>& args, const TCHAR *exedir, uint32_t priority, bool hidden, bool minimized) override;
     virtual void close() override;
     virtual bool processAlive() override;
+    virtual void terminate() override;
     virtual std::string getOutput() override;
     virtual int stdInClose() override;
     virtual int stdInWrite(const void *data, const size_t dataSize) override;
@@ -166,6 +168,7 @@ public:
 protected:
     virtual int startPipes() override;
     PROCESS_INFORMATION m_pi;
+    HANDLE m_job;
 };
 #else
 
@@ -181,6 +184,7 @@ public:
     virtual int run(const std::vector<tstring>& args, const TCHAR *exedir, uint32_t priority, bool hidden, bool minimized) override;
     virtual void close() override;
     virtual bool processAlive() override;
+    virtual void terminate() override;
     virtual std::string getOutput() override;
     virtual int stdInClose() override;
     virtual int stdInWrite(const void *data, const size_t dataSize) override;
