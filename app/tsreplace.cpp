@@ -2335,6 +2335,7 @@ TSReplace::EncoderType TSReplace::getEncoderType() {
         return EncoderType::Unknwon;
     }
     auto output = encoder->getOutput();
+    encoder->waitAndGetExitCode();
     // outputの1行目を取得
     if (auto linedndpos = output.find_first_of("\n"); linedndpos != std::string::npos) {
         output = output.substr(0, linedndpos);

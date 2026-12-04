@@ -26,11 +26,13 @@
 // --------------------------------------------------------------------------------------------
 
 #if !(defined(_WIN32) || defined(_WIN64))
+#include <cerrno>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include "rgy_pipe.h"
 #include "rgy_tchar.h"
@@ -40,7 +42,7 @@ RGYPipeProcessLinux::RGYPipeProcessLinux() :
 }
 
 RGYPipeProcessLinux::~RGYPipeProcessLinux() {
-
+    close();
 }
 
 int RGYPipeProcessLinux::startPipes() {
@@ -282,32 +284,34 @@ int RGYPipeProcessLinux::stdErrFpClose() {
 }
 
 tstring RGYPipeProcessLinux::getOutput() {
-    std::string outstr;
-    std::vector<uint8_t> bufferOut, bufferErr;
-    while (stdOutRead(bufferOut) >= 0
-        || ((m_pipe.stdErr.mode & (PIPE_MODE_ENABLE | PIPE_MODE_MUXED)) == (PIPE_MODE_ENABLE | PIPE_MODE_MUXED) && stdErrRead(bufferErr) >= 0)) {
-        if (bufferOut.size() > 0) {
-            outstr.append((const char *)bufferOut.data(), bufferOut.size());
-            bufferOut.clear();
+    // 片方だけを読み続けると、もう片方のパイプが一杯になった子プロセスが止まるので、並行して読み込む
+    const bool readStdErr = (m_pipe.stdErr.mode & (PIPE_MODE_ENABLE | PIPE_MODE_MUXED)) == (PIPE_MODE_ENABLE | PIPE_MODE_MUXED);
+    struct pollfd fds[2] = {
+        { m_pipe.stdOut.h_read, POLLIN, 0 },
+        { readStdErr ? m_pipe.stdErr.h_read : -1, POLLIN, 0 } // 負の値は無視される
+    };
+    std::string output[2];
+    while (fds[0].fd >= 0 || fds[1].fd >= 0) {
+        if (poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
         }
-        if (bufferErr.size() > 0) {
-            outstr.append((const char *)bufferErr.data(), bufferErr.size());
-            bufferErr.clear();
+        for (int i = 0; i < 2; i++) {
+            if (fds[i].fd < 0 || fds[i].revents == 0) {
+                continue;
+            }
+            char buffer[4096];
+            const auto bytes_read = read(fds[i].fd, buffer, sizeof(buffer));
+            if (bytes_read > 0) {
+                output[i].append(buffer, bytes_read);
+            } else if (bytes_read == 0 || errno != EINTR) {
+                fds[i].fd = -1;
+            }
         }
     }
-    stdOutRead(bufferOut);
-    if ((m_pipe.stdErr.mode & (PIPE_MODE_ENABLE | PIPE_MODE_MUXED)) == (PIPE_MODE_ENABLE | PIPE_MODE_MUXED)) {
-        stdErrRead(bufferErr);
-    }
-    if (bufferOut.size() > 0) {
-        outstr.append((const char *)bufferOut.data(), bufferOut.size());
-        bufferOut.clear();
-    }
-    if (bufferErr.size() > 0) {
-        outstr.append((const char *)bufferErr.data(), bufferErr.size());
-        bufferErr.clear();
-    }
-    return char_to_tstring(outstr);
+    return char_to_tstring(output[0] + output[1]);
 }
 
 bool RGYPipeProcessLinux::processAlive() {
