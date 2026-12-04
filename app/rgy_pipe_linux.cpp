@@ -29,6 +29,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <unistd.h>
 #include <sys/wait.h>
 #include "rgy_pipe.h"
@@ -80,6 +81,10 @@ int RGYPipeProcessLinux::run(const tstring& cmd_line, const TCHAR *exedir, uint3
 int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exedir, uint32_t priority, bool hidden, bool minimized) {
     startPipes();
 
+    if (m_pipe.stdIn.mode) {
+        signal(SIGPIPE, SIG_IGN); // 子プロセスが先に終了した場合は、書き込みエラーとして扱う
+    }
+
     m_phandle = fork();
     if (m_phandle < 0) {
         return 1;
@@ -87,6 +92,7 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
 
     if (m_phandle == 0) {
         //子プロセス
+        signal(SIGPIPE, SIG_DFL); // 無視する設定はexec後も引き継がれるので、元に戻す
         if (m_pipe.stdIn.mode) {
             ::close(m_pipe.stdIn.h_write);
             dup2(m_pipe.stdIn.h_read, STDIN_FILENO);
