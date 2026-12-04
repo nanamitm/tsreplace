@@ -3209,6 +3209,13 @@ const TCHAR *cmd_short_opt_to_long(TCHAR short_opt) {
 }
 
 int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, const int argc, TSRReplaceParams& prm) {
+    for (const auto name : { _T("input"), _T("replace"), _T("output"), _T("replace-format"), _T("cut-list"), _T("start-point"),
+                             _T("replace-delay"), _T("encoder"), _T("startup-preroll"), _T("service"), _T("log"), _T("log-level") }) {
+        if (_tcscmp(option_name, name) == 0 && (i + 1 >= argc || strInput[i + 1] == nullptr)) {
+            _ftprintf(stderr, _T("Missing value for --%s\n"), option_name);
+            return 1;
+        }
+    }
     if (IS_OPTION("input")) {
         i++;
         prm.input = strInput[i];
@@ -3293,10 +3300,6 @@ int ParseOneOption(const TCHAR *option_name, const TCHAR **strInput, int& i, con
         return 0;
     }
     if (IS_OPTION("startup-preroll")) {
-        if (i + 1 >= argc || strInput[i + 1] == nullptr) {
-            _ftprintf(stderr, _T("Missing value for --%s\n"), option_name);
-            return 1;
-        }
         i++;
         try {
             size_t consumed = 0;
