@@ -391,7 +391,37 @@ static bool testSyncAfterLongInvalidInput() {
     return true;
 }
 
+// 192/204バイトのパケットは、188バイトのTSパケットの後ろに4/16バイトが続く。
+// ペイロードは188バイトの位置で終わるため、末尾の追加バイトをペイロードとして読まない。
+static bool testExtendedPacketPayload() {
+    for (const int unitSize : {192, 204}) {
+        const auto extend = [unitSize](RGYTSPacket packet) {
+            packet.packet.resize(unitSize, 0x5a);
+            return packet;
+        };
+        const auto pat = extend(makePAT(0, { { 0x1f0, 101 } }));
+        const auto pmt = extend(makePMT(0x1f0, 101, 0x111));
+        if (pat.payload() != pat.data() + 4) {
+            std::fprintf(stderr, "%dバイトのパケットのペイロードの位置が違います\n", unitSize);
+            return false;
+        }
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, 101);
+        demuxer.parse(&pat);
+        demuxer.parse(&pmt);
+        if (!demuxer.pat() || !demuxer.service() || demuxer.service()->vid.stream.pid != 0x111) {
+            std::fprintf(stderr, "%dバイトのパケットのPAT/PMTを読めません\n", unitSize);
+            return false;
+        }
+    }
+    RGYTSPacket empty = {};
+    empty.packet.resize(188);
+    empty.header.payloadSize = 0;
+    return empty.payload() == nullptr;
+}
+
 int main() {
+    if (!testExtendedPacketPayload()) return 1;
     if (!testSyncAfterLongInvalidInput()) { std::fprintf(stderr, "Sync buffer grew or failed to recover\n"); return 1; }
     if (!testPESPayloadStart()) { std::fprintf(stderr, "Invalid PES timestamp selection\n"); return 1; }
     if (!testMultiSectionPAT()) { std::fprintf(stderr, "Multi-section PAT selection failed\n"); return 1; }
