@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdarg>
 #include <optional>
+#include <unordered_map>
 #include "rgy_tsutil.h"
 #include "rgy_tsstruct.h"
 #include "rgy_err.h"
@@ -108,7 +109,8 @@ struct RGYTSDemuxResult {
     int64_t dts;
     int64_t pcr;
     std::unique_ptr<RGYTSPESHeader> pesHeader;
-    std::unique_ptr<RGYTS_PSI> psi;
+    std::shared_ptr<const RGYTS_PSI> psi;
+    std::vector<std::shared_ptr<const RGYTS_PSI>> completedPMTs;
 
     RGYTSDemuxResult();
 };
@@ -116,8 +118,7 @@ struct RGYTSDemuxResult {
 struct RGYTSDemuxProgram {
     RGYTS_PMT_PID pmt_pid;
     RGYService service;
-    RGYTS_PSI pmtPsi; // PMT抽出用領域
-    std::unique_ptr<RGYTS_PSI> lastValidPmt; // CRC検証済みの直近のPMT (破損・未完成のセクションを使わないため)
+    std::shared_ptr<const RGYTS_PSI> lastValidPmt; // CRC検証済みの直近のPMT (破損・未完成のセクションを使わないため)
 
     RGYTSDemuxProgram();
 };
@@ -135,6 +136,7 @@ public:
     const int64_t pcr() const { return m_pcr; }
     const RGYService *service() const { return m_targetService; }
     const RGYTS_PMT_PID *selectServiceID();
+    const RGYTS_PSI *selectedPMT();
     bool isSelectedServiceFound() const; // 指定されたサービスがPATに存在するかどうか (指定がなければtrue)
     void resetPCR();
     void resetPSICache();
@@ -145,13 +147,11 @@ protected:
     RGYTSDemuxProgram *selectProgramFromPMTPID(const int pmt_pid, const int program_number);
     RGYTSDemuxProgram *selectProgramFromPID(const int pid);
     const RGYTS_PMT_PID *selectServiceID(const int serviceID);
-    int parsePSI(RGYTS_PSI *psi, const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
     std::unique_ptr<RGYTS_PAT> parsePAT(const uint8_t *ptr, const int payloadSize, const int unitStart, const int counter);
 
     std::unique_ptr<RGYTS_PAT> parsePATSection(const uint8_t *data, int size);
 
-    void parsePMT(RGYTSDemuxProgram *program, const uint8_t *payload, const int payloadSize, const int unitStart, const int counter);
-    bool parsePMT(RGYTSDemuxProgram *program);
+    bool parsePMT(RGYTSDemuxProgram *program, const RGYTS_PSI *psi);
     int64_t parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet);
     int64_t packetPTS(const uint8_t *packet);
     int64_t parsePESPTS(const uint8_t *ptr);
@@ -198,6 +198,7 @@ protected:
         int version = -1;
         std::vector<std::optional<std::vector<RGYTS_PMT_PID>>> sections;
     } m_patAssembly;
+    std::unordered_map<int, RGYTS_PSI> m_pmtAssemblies;
     std::vector<std::unique_ptr<RGYTSDemuxProgram>> m_programs;
     std::unique_ptr<RGYTSDemuxProgram> m_retiredProgram; // PATから消えた対象サービス (次の対象が決まるまで保持する)
     RGYService *m_targetService;

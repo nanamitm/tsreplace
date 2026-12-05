@@ -284,7 +284,10 @@ protected:
     void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
     RGY_ERR writeReplacedPAT(const RGYTS_PAT *pat);
-    RGY_ERR writeReplacedPMT(const RGYTSDemuxResult& result);
+    RGY_ERR writePAT(RGYTSPacket *packet, const RGYTS_PAT *pat);
+    RGY_ERR writePMTSection(const uint8_t *section, size_t length, int pid);
+    RGY_ERR writeReplacedPMT(const RGYTS_PSI& psi, int pid);
+    RGY_ERR writePMTs(RGYTSPacket *packet, const RGYTSDemuxResult& result, bool pcrPidChanged);
     RGY_ERR writeReplacedVideo();
     RGY_ERR writeReplacedVideo(AVPacket *pkt);
     int64_t getOrigPtsOffset();
@@ -355,6 +358,7 @@ protected:
     bool m_startupPrerollPending;
     int m_startupPrerollMs;
     uint16_t m_startupPmtPID;
+    int m_startupProgramNumber; // プリロールに使うPMTのprogram_number
     uint16_t m_startupPcrPID;
     size_t m_outputBlockSize; // ファイル出力をまとめる単位
     bool m_outputIsPipe; // 出力先が標準出力かどうか
@@ -383,10 +387,15 @@ protected:
     int64_t m_vidFirstTimestampOut;    // 起点のtimestamp
     int64_t m_vidFirstPacketPTS;       // 最初のパケットのPTS
     std::vector<uint8_t> m_lastPat; // 直前の出力PATデータ
-    std::vector<uint8_t> m_lastPmt; // 直前の出力PMTデータ
+    std::unordered_map<int, std::vector<uint8_t>> m_lastPmts; // program_number ごとの出力セクション
     std::unique_ptr<TSReplaceVideo> m_videoReplace; // 置き換え対象の動画の読み込み用
     uint8_t m_patCounter; // 出力PATのカウンタ
-    uint8_t m_pmtCounter; // 出力PMTのカウンタ
+    int m_patVersionOut; // 直前に出力したPATのversion (未出力なら-1)
+    struct PMTOutput {
+        uint8_t counter = 0;
+        bool repacketize = false;
+    };
+    std::unordered_map<int, PMTOutput> m_pmtOutputs; // PID ごとに continuity_counter を管理
     uint8_t m_vidCounter; // 出力映像のカウンタ
     int64_t m_ptswrapOffset; // PCR wrapの加算分
     bool m_addAud; // audの挿入
