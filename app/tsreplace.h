@@ -234,6 +234,9 @@ struct TSRReplaceParams {
 struct TSRPidCutState {
     bool keepPES = false;
     bool seenPUSI = false;
+    // PESヘッダーが複数のTSパケットにまたがる場合、時刻が揃うまで保留する。
+    std::vector<RGYTSPacket> pesHeaderPackets;
+    std::vector<uint8_t> pesHeaderPrefix;
     bool tailTrimPESFound = false; // 末尾トリム位置以降のPTSをもつPESを確認したか。
     bool tailTrimReached = false;  // このPIDの出力を、末尾トリム位置まで終えたか。
     // 音声はフレーム単位でカットするため、PES全体が揃うまで出力を保留する。
@@ -243,6 +246,7 @@ struct TSRPidCutState {
     int64_t heldSourceClock = TIMESTAMP_INVALID_VALUE;
     TSRADTSParser adtsParser;
     bool keepFrame = false; // 最後に始まったフレームを出力するか。
+    bool lastPESWithoutPTS = false; // 直前のPESにPTSがなかったか。PTSのない文字スーパーは末尾トリム後に待たない。
 };
 
 class TSReplace {
@@ -279,6 +283,10 @@ protected:
     bool keepADTSFrame(int64_t pts, int64_t sourceClock) const;
     RGY_ERR holdADTSPacket(const RGYTSPacket *pkt, int64_t pts, int64_t sourceClock);
     RGY_ERR finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool dropIncompleteFrame);
+    RGY_ERR writeCutPESPacket(RGYTSPacket *pkt);
+    bool isAudioPID(uint16_t pid) const;
+    void discardPESHeader(uint16_t pid, TSRPidCutState& state, const TCHAR *reason);
+    void discardPendingPESHeaders();
     RGY_ERR writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, bool validPTS);
     RGY_ERR flushHeldADTSPES(bool dropIncompleteFrame = false);
     void updatePcrPID();
@@ -410,7 +418,7 @@ protected:
     std::unordered_map<uint16_t, TSRPidCutState> m_pidCutState; // PID ごとの PES 出力状態
     bool m_outputStarted; // 出力開始点に達したか
     TSRSourceClock m_sourceClock; // トリムやカットの判定に使う現在の時刻
-    std::vector<uint8_t> m_audioBeforeStart; // 出力開始点に達する前に確定した音声
+    std::vector<uint8_t> m_pesBeforeStart; // 出力開始点に達する前に確定したPES
     decltype(parse_nal_unit_h264_c) *m_parseNalH264; // H.264用のnal unit分解関数へのポインタ
 
     decltype(parse_nal_unit_hevc_c) *m_parseNalHevc; // HEVC用のnal unit分解関数へのポインタ

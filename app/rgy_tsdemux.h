@@ -137,6 +137,7 @@ public:
     const RGYService *service() const { return m_targetService; }
     const RGYTS_PMT_PID *selectServiceID();
     const RGYTS_PSI *selectedPMT();
+    static RGYTSPESHeader parsePESHeader(const uint8_t *data, size_t size);
     bool isSelectedServiceFound() const; // 指定されたサービスがPATに存在するかどうか (指定がなければtrue)
     void resetPCR();
     void resetPSICache();
@@ -154,7 +155,7 @@ protected:
     bool parsePMT(RGYTSDemuxProgram *program, const RGYTS_PSI *psi);
     int64_t parsePCR(const RGYTSPacketHeader& packetHeader, const uint8_t *packet);
     int64_t packetPTS(const uint8_t *packet);
-    int64_t parsePESPTS(const uint8_t *ptr);
+    static int64_t parsePESPTS(const uint8_t *ptr);
     RGYTSPESHeader parsePESHeader(const RGYTSPacket& pkt);
 
     void AddMessage(RGYLogLevel log_level, const tstring &str) {

@@ -1199,7 +1199,7 @@ TSReplace::TSReplace() :
     m_pidCutState(),
     m_outputStarted(false),
     m_sourceClock(),
-    m_audioBeforeStart(),
+    m_pesBeforeStart(),
     m_parseNalH264(get_parse_nal_unit_h264_func()),
     m_parseNalHevc(get_parse_nal_unit_hevc_func()),
     m_encoder(),
@@ -1378,7 +1378,7 @@ RGY_ERR TSReplace::init(std::shared_ptr<RGYLog> log, const TSRReplaceParams& prm
         }
         m_ccRewriter.reset();
         m_pidCutState.clear();
-        m_audioBeforeStart.clear();
+        m_pesBeforeStart.clear();
         if (!m_removeNonTargetService) {
             AddMessage(RGY_LOG_ERROR, _T("--preserve-other-services cannot be used with --cut-list.\n"));
             return RGY_ERR_INVALID_PARAM;
@@ -1830,8 +1830,7 @@ bool splitPESHeaderAndPayload(const std::vector<uint8_t>& pesData,
 bool TSReplace::isCutPES(uint16_t pid) const {
     const auto service = m_demuxer->service();
     return cutMode() && service != nullptr
-        && tsrIsPESCutTargetPID(pid, service->aud0.stream.pid, service->aud1.stream.pid,
-            service->cap.stream.pid, service->pidSuperimpose);
+        && tsrIsPESCutTargetPID(pid, *service);
 }
 
 // フレーム単位でカットする音声のPIDかどうか
@@ -1840,12 +1839,9 @@ bool TSReplace::isCutADTSAudio(uint16_t pid) const {
     if (!cutMode() || service == nullptr) {
         return false;
     }
-    for (const auto& stream : { service->aud0.stream, service->aud1.stream }) {
-        if (stream.pid > 0 && stream.pid == pid) {
-            return stream.type == RGYTSStreamType::ADTS_TRANSPORT;
-        }
-    }
-    return false;
+    return std::any_of(service->pidList.begin(), service->pidList.end(), [pid](const auto& stream) {
+        return stream.pid == pid && stream.type == RGYTSStreamType::ADTS_TRANSPORT;
+    });
 }
 
 bool TSReplace::keepADTSFrame(int64_t pts, int64_t sourceClock) const {
@@ -1943,43 +1939,126 @@ RGY_ERR TSReplace::finalizeHeldADTSPES(uint16_t pid, TSRPidCutState& state, bool
         }
     }
     for (auto& packetData : packets) {
-        if (!m_outputStarted) { // PAT/PMTより後に出力する
-            m_audioBeforeStart.insert(m_audioBeforeStart.end(), packetData.begin(), packetData.end());
-            continue;
-        }
         RGYTSPacket packet = {};
         packet.packet = std::move(packetData);
-        if (auto err = writePacket(&packet); err != RGY_ERR_NONE) {
+        if (auto err = writeCutPESPacket(&packet); err != RGY_ERR_NONE) {
             return err;
         }
     }
     return RGY_ERR_NONE;
 }
 
+RGY_ERR TSReplace::writeCutPESPacket(RGYTSPacket *pkt) {
+    if (!m_outputStarted) { // PAT/PMTより後に出力する
+        m_pesBeforeStart.insert(m_pesBeforeStart.end(), pkt->packet.begin(), pkt->packet.end());
+        return RGY_ERR_NONE;
+    }
+    return writePacket(pkt);
+}
+
+bool TSReplace::isAudioPID(uint16_t pid) const {
+    const auto service = m_demuxer->service();
+    return service != nullptr && std::any_of(service->pidList.begin(), service->pidList.end(), [pid](const auto& stream) {
+        return stream.pid == pid && stream.isAudio();
+    });
+}
+
+// ヘッダーが揃う前のPESを、出力せずに捨てる
+void TSReplace::discardPESHeader(uint16_t pid, TSRPidCutState& state, const TCHAR *reason) {
+    AddMessage(RGY_LOG_WARN, _T("PID 0x%04x: Dropped a PES because of %s.\n"), pid, reason);
+    state.pesHeaderPackets.clear();
+    state.pesHeaderPrefix.clear();
+    state.keepPES = false;
+}
+
+// 出力を終える時点でヘッダーが揃っていないPESを捨てる
+void TSReplace::discardPendingPESHeaders() {
+    for (auto& [pid, state] : m_pidCutState) {
+        if (!state.pesHeaderPackets.empty()) {
+            discardPESHeader(pid, state, _T("the end of output before its header was complete"));
+        }
+    }
+}
+
 // カット対象のPESのパケットを出力する
 RGY_ERR TSReplace::writeCutPES(RGYTSPacket *pkt, const RGYTSDemuxResult& result, bool validPTS) {
     const auto pid = pkt->header.PID;
-    const auto pts = validPTS ? result.pts : TIMESTAMP_INVALID_VALUE;
+    auto pts = validPTS ? result.pts : TIMESTAMP_INVALID_VALUE;
     const auto sourceClock = m_sourceClock.timestamp();
     if (isCutADTSAudio(pid)) {
-        // 音声はフレーム単位でカットするので、PESが揃ってから出力する。
         return holdADTSPacket(pkt, pts, sourceClock);
     }
+
     auto& state = m_pidCutState[pid];
-    if (pkt->header.PayloadStartFlag) {
-        const auto referenceTimestamp = tsrPESCutReferenceTimestamp(pts, sourceClock);
-        auto keepPES = !isCutTimestamp(referenceTimestamp)
-            && (tailTrimPTS() == TIMESTAMP_INVALID_VALUE || referenceTimestamp == TIMESTAMP_INVALID_VALUE
-                || diffTimestampTsAMinusB(referenceTimestamp, tailTrimPTS()) < 0);
-        if (keepPES && result.pts != TIMESTAMP_INVALID_VALUE
-            && !tsPacketRewritePESTimestamps(pkt->packet.data(), pkt->datasize(), mapToOutput(result.pts), mapToOutput(result.dts))) {
-            AddMessage(RGY_LOG_WARN, _T("PID 0x%04x: Failed to rewrite timestamps in the PES header; dropping this PES.\n"), pid);
-            keepPES = false;
+    auto& pending = state.pesHeaderPackets;
+    auto& prefix = state.pesHeaderPrefix;
+    const auto start = pkt->header.PayloadStartFlag;
+    const auto *payload = pkt->payload();
+    if (start && payload) {
+        if (!pending.empty()) {
+            discardPESHeader(pid, state, _T("the next PES started before its header was complete"));
         }
         state.seenPUSI = true;
-        state.keepPES = keepPES;
+        state.keepPES = false;
+        state.heldSourceClock = sourceClock;
+    } else if (pending.empty()) {
+        return (state.seenPUSI && state.keepPES) ? writeCutPESPacket(pkt) : RGY_ERR_NONE;
+    } else if (!payload) {
+        return RGY_ERR_NONE; // PCRは呼び出し元で出力済み
+    } else {
+        const auto lastCounter = pending.back().header.Counter;
+        if (pkt->header.Counter == lastCounter) return RGY_ERR_NONE; // 重複パケット
+        if (pkt->header.Counter != ((lastCounter + 1) & 0x0f)) {
+            // 欠けたパケットにヘッダーの続きがあったかもしれない。CCは出力時に付け直すので、
+            // このまま出力すると後段で欠落を検出できなくなる。
+            discardPESHeader(pid, state, _T("a continuity counter gap inside its header"));
+            return RGY_ERR_NONE;
+        }
     }
-    return (state.seenPUSI && state.keepPES) ? writePacket(pkt) : RGY_ERR_NONE;
+
+    constexpr size_t maxPrefix = PES_HEADER_SIZE + 10; // 固定部とPTS/DTSだけを集める
+    const auto count = std::min<size_t>(maxPrefix - prefix.size(), pkt->header.payloadSize);
+    prefix.insert(prefix.end(), payload, payload + count);
+    pending.push_back(*pkt);
+    if (prefix.size() < PES_START_SIZE) return RGY_ERR_NONE;
+    // PTS/DTSを持ちうるヘッダーの場合だけ、時刻の部分が揃うまで待つ。
+    static constexpr uint8_t PES_START_CODE[] = { 0x00, 0x00, 0x01 };
+    if (std::equal(std::begin(PES_START_CODE), std::end(PES_START_CODE), prefix.begin())
+        && rgyPESStreamHasOptionalHeader(prefix[3])) {
+        if (prefix.size() < PES_HEADER_SIZE) return RGY_ERR_NONE;
+        const size_t timestampBytes = ((prefix[6] & 0xc0) == 0x80 && (prefix[7] & 0x80)) ? ((prefix[7] & 0x40) ? 10 : 5) : 0;
+        if (prefix.size() < PES_HEADER_SIZE + std::min<size_t>(prefix[8], timestampBytes)) return RGY_ERR_NONE;
+    }
+
+    const auto pes = RGYTSDemuxer::parsePESHeader(prefix.data(), prefix.size());
+    state.lastPESWithoutPTS = pes.pts == TIMESTAMP_INVALID_VALUE;
+    if (!start && pes.pts != TIMESTAMP_INVALID_VALUE && m_sourceClock.update(pid, pes.pts, TIMESTAMP_INVALID_VALUE)) {
+        pts = pes.pts;
+    }
+    const auto referenceTimestamp = tsrPESCutReferenceTimestamp(pts, state.heldSourceClock);
+    // 字幕は表示時刻が先頭トリムより前なら出力しない。音声は先頭のフレームを欠かさないよう、
+    // 出力開始後に始まるPESは時刻が先頭トリムより前でも残す。
+    const auto beforeHead = headTrimPTS() != TIMESTAMP_INVALID_VALUE && referenceTimestamp != TIMESTAMP_INVALID_VALUE
+        && diffTimestampTsAMinusB(referenceTimestamp, headTrimPTS()) < 0
+        && !(m_outputStarted && isAudioPID(pid));
+    state.keepPES = !isCutTimestamp(referenceTimestamp) && !beforeHead
+        && (tailTrimPTS() == TIMESTAMP_INVALID_VALUE || referenceTimestamp == TIMESTAMP_INVALID_VALUE
+            || diffTimestampTsAMinusB(referenceTimestamp, tailTrimPTS()) < 0);
+    if (state.keepPES && pes.pts != TIMESTAMP_INVALID_VALUE) {
+        state.keepPES = tsrRewritePESHeaderTimestamps(prefix.data(), prefix.size(), mapToOutput(pes.pts), mapToOutput(pes.dts));
+    }
+    if (state.keepPES) {
+        size_t copied = 0;
+        for (auto& packet : pending) {
+            const auto bytes = std::min<size_t>(packet.header.payloadSize, prefix.size() - copied);
+            std::copy_n(prefix.data() + copied, bytes, packet.packet.end() - packet.header.payloadSize);
+            copied += bytes;
+            if (auto err = writeCutPESPacket(&packet); err != RGY_ERR_NONE) return err;
+        }
+    }
+    pending.clear();
+    prefix.clear();
+    return RGY_ERR_NONE;
 }
 
 RGY_ERR TSReplace::flushHeldADTSPES(bool dropIncompleteFrame) {
@@ -2915,6 +2994,11 @@ RGY_ERR TSReplace::restruct() {
     bool replaceDelayOutputAudioStarted = false; // m_replaceDelay > 0の場合に、音声出力を開始したかどうかのフラグ
     bool tailTrimReached = false;
     std::vector<uint16_t> tailAudioPIDs;
+    std::vector<uint16_t> tailTextPIDs;
+    // 末尾トリム位置に達した後、遅れて届くPESを待つPCRの範囲
+    constexpr int64_t TAIL_DRAIN_LIMIT = 10 * TS_TIMEBASE;
+    constexpr int64_t TAIL_DRAIN_BACKWARD = TS_TIMEBASE;
+    int64_t tailDrainPCR = TIMESTAMP_INVALID_VALUE;
 
     //本解析
     for (;;) {
@@ -2929,6 +3013,7 @@ RGY_ERR TSReplace::restruct() {
                     if (auto flushErr = flushHeldADTSPES(tailTrimPTS() != TIMESTAMP_INVALID_VALUE); flushErr != RGY_ERR_NONE) {
                         return flushErr;
                     }
+                    discardPendingPESHeaders();
                     // 最後のPAT/PMT/PCRより後に届いた映像の分を出力する
                     if (!tailTrimReached && outputState == TSROutputState::Output && pat) {
                         if (auto videoErr = writeReplacedVideo(); (videoErr != RGY_ERR_NONE && videoErr != RGY_ERR_MORE_DATA)) {
@@ -2957,11 +3042,33 @@ RGY_ERR TSReplace::restruct() {
             if (auto err = (RGY_ERR)m_outputError.load(); err != RGY_ERR_NONE) {
                 return err;
             }
-            // 多重化順序による遅れを考慮し、各音声PIDの境界PESまで読み進める。
-            // PMTにだけ存在する音声PIDやPTSのない音声は、入力EOFまで待つ。
-            if (tailTrimReached && std::all_of(tailAudioPIDs.begin(), tailAudioPIDs.end(),
-                [this](uint16_t pid) { return m_pidCutState[pid].tailTrimReached; })) {
-                return RGY_ERR_NONE;
+            if (tailTrimReached) {
+                // 各音声PIDの境界PESと、遅れて届くことがあるPTS付きの字幕・文字スーパーを待つ。
+                // 待つのは、末尾トリム位置に達してからPCRが TAIL_DRAIN_LIMIT 進むまでに限る。
+                // PCRが巻き戻った場合は別の時間軸の入力なので、その時点で打ち切る。
+                const auto audioDone = std::all_of(tailAudioPIDs.begin(), tailAudioPIDs.end(),
+                    [this](uint16_t pid) { return m_pidCutState[pid].tailTrimReached; });
+                const auto textDone = std::all_of(tailTextPIDs.begin(), tailTextPIDs.end(),
+                    [this](uint16_t pid) { return m_pidCutState[pid].lastPESWithoutPTS; });
+                bool drainEnded = false;
+                if (const auto pcr = m_sourceClock.pcr(); pcr != TIMESTAMP_INVALID_VALUE) {
+                    if (tailDrainPCR == TIMESTAMP_INVALID_VALUE) {
+                        tailDrainPCR = pcr;
+                    }
+                    const auto elapsed = diffTimestampTsAMinusB(pcr, tailDrainPCR);
+                    drainEnded = elapsed < -TAIL_DRAIN_BACKWARD || elapsed >= TAIL_DRAIN_LIMIT;
+                }
+                if ((audioDone && textDone) || drainEnded) {
+                    if (!(audioDone && textDone)) {
+                        AddMessage(RGY_LOG_DEBUG, _T("Stopped waiting for PES after the tail trim at PCR %11lld.\n"),
+                            (long long)m_sourceClock.pcr());
+                    }
+                    if (auto err = flushHeldADTSPES(true); err != RGY_ERR_NONE) {
+                        return err;
+                    }
+                    discardPendingPESHeaders();
+                    return RGY_ERR_NONE;
+                }
             }
             if (!tailTrimReached && outputState == TSROutputState::Output && pat) {
                 if (tspkt->header.PID == 0x00) { //PAT
@@ -2998,9 +3105,13 @@ RGY_ERR TSReplace::restruct() {
                 AddMessage(RGY_LOG_DEBUG, _T("Reached tail trim %11lld; draining audio and caption PES.\n"),
                     (long long)tailTrimPTS());
                 tailTrimReached = true;
+                tailDrainPCR = m_sourceClock.pcr();
                 if (const auto targetService = m_demuxer->service(); targetService != nullptr) {
-                    for (const auto pid : { targetService->aud0.stream.pid, targetService->aud1.stream.pid }) {
-                        if (pid > 0) tailAudioPIDs.push_back((uint16_t)pid);
+                    for (const auto pid : { targetService->cap.stream.pid, targetService->pidSuperimpose }) {
+                        if (pid > 0) tailTextPIDs.push_back((uint16_t)pid);
+                    }
+                    for (const auto& stream : targetService->pidList) {
+                        if (stream.isAudio()) tailAudioPIDs.push_back((uint16_t)stream.pid);
                     }
                 }
                 m_vidDTSOut = mapToOutput(tailTrimPTS());
@@ -3042,6 +3153,7 @@ RGY_ERR TSReplace::restruct() {
                 if (auto err = flushHeldADTSPES(); err != RGY_ERR_NONE) {
                     return err;
                 }
+                discardPendingPESHeaders();
                 return RGY_ERR_NONE;
             }
 
@@ -3056,6 +3168,13 @@ RGY_ERR TSReplace::restruct() {
                         if (auto err = holdADTSPacket(tspkt.get(), validPTS ? ret.pts : TIMESTAMP_INVALID_VALUE, curTimestamp); err != RGY_ERR_NONE) {
                             return err;
                         }
+                    } else if (headTrimPTS() != TIMESTAMP_INVALID_VALUE && isCutPES(tspkt->header.PID)) {
+                        // 先頭トリムより前に始まる分割ヘッダーのPTSも組み立てる。
+                        if (ret.pcr != TIMESTAMP_INVALID_VALUE) {
+                            std::vector<uint8_t> unusedPCR;
+                            tsrExtractPCRPacket(tspkt->packet.data(), unusedPCR);
+                        }
+                        if (auto err = writeCutPES(tspkt.get(), ret, validPTS); err != RGY_ERR_NONE) return err;
                     }
                     continue;
                 }
@@ -3069,11 +3188,11 @@ RGY_ERR TSReplace::restruct() {
                         if (auto err = writeReplacedPMT(*psi, selected->pmt_pid); err != RGY_ERR_NONE) return err;
                     }
                 }
-                if (!m_audioBeforeStart.empty()) {
-                    RGYTSPacket audio = {};
-                    audio.packet = std::move(m_audioBeforeStart);
-                    m_audioBeforeStart.clear();
-                    if (auto err = writePacket(&audio); err != RGY_ERR_NONE) {
+                if (!m_pesBeforeStart.empty()) {
+                    RGYTSPacket pes = {};
+                    pes.packet = std::move(m_pesBeforeStart);
+                    m_pesBeforeStart.clear();
+                    if (auto err = writePacket(&pes); err != RGY_ERR_NONE) {
                         return err;
                     }
                 }
