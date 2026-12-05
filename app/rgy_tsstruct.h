@@ -71,8 +71,12 @@ struct RGYTSPacket {
     const size_t datasize() const {
         return packet.size();
     }
+    // packetは同期バイトから始まり、192/204バイトの形式では188バイトのTSパケットの後ろに4/16バイトが続く。
+    // ペイロードは188バイトのTSパケットの末尾で終わるため、packet.size()ではなく188を基準にする。
     const uint8_t *payload() const {
-        return (header.payloadSize > 0) ? packet.data() + packet.size() - header.payloadSize : nullptr;
+        const size_t tsPacketSize = packet.size() < 188 ? packet.size() : 188;
+        return (header.payloadSize > 0 && (size_t)header.payloadSize <= tsPacketSize)
+            ? packet.data() + tsPacketSize - header.payloadSize : nullptr;
     }
 };
 
