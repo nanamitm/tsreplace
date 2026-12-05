@@ -3,6 +3,7 @@
 
 import argparse
 import random
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -143,6 +144,35 @@ class Tester:
         for offset, value in ((22, b"\xff"), (24, b"\xff\xff"), (26, b"\xff\xff")):
             path.write_bytes(data[:header + offset] + value + data[header + offset + len(value):])
             assert 0 <= self.execute(path).returncode < 256, offset
+
+    def test_no_keyframe(self):
+        source = self.encode("long-gop.ts", "libx264", "-g", "240", "-bf", "0")
+        replacement = self.root / "without-keyframe.ts"
+        run(self.ffmpeg + ["-i", source, "-ss", "1", "-t", "1", "-map", "0:v", "-c", "copy", "-copyinkf", replacement])
+        previous = b"existing recording"
+        self.output.write_bytes(previous)
+        result = subprocess.run(
+            [str(a) for a in (self.exe, "-i", self.input, "-r", replacement, "-o", self.output)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT)
+        assert 0 < result.returncode < 256 and b"without a keyframe" in result.stdout, result.stdout[-1000:]
+        assert self.output.read_bytes() == previous
+
+    def test_first_packet_selected_service(self):
+        source = self.root / "two-services.ts"
+        run(self.ffmpeg + ["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25",
+                           "-itsoffset", "5", "-f", "lavfi", "-i", "color=blue:size=160x90:rate=25",
+                           "-map", "0:v", "-map", "1:v", "-c:v", "mpeg2video", "-g", "12", "-t", "9",
+                           "-program", "program_num=102:st=0", "-program", "program_num=101:st=1", source])
+        replacement = self.encode("service-replacement.mp4", "libx264", "-t", "2", "-bf", "0")
+        result = subprocess.run(
+            [str(a) for a in (self.exe, "-i", source, "-r", replacement, "-o", self.output,
+                              "--service", 101, "--start-point", "firstpacket")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT)
+        assert result.returncode == 0, result.stdout[-1000:]
+        frame = re.search(rb"First frame\s+PTS:\s+(\d+)", result.stdout)
+        assert frame, result.stdout[-1000:]
+        timestamps = Output(self.output.read_bytes()).times.get(0x101, [])
+        assert timestamps and min(p for p, _ in timestamps) == int(frame[1]), result.stdout[-1000:]
 
 
 def main():

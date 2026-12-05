@@ -73,13 +73,13 @@ enum class RGYHEVCBsf {
 };
 
 struct AVDemuxFormat {
-    std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)> formatCtx; //動画ファイルのformatContext
+    std::unique_ptr<AVFormatContext, RGYAVDeleter<AVFormatContext>> formatCtx; // 開いた入力
     double                    analyzeSec;            //動画ファイルを先頭から分析する時間
     bool                      isPipe;                //入力がパイプ
     bool                      lowLatency;            //低遅延モード
     AVDictionary             *formatOptions;         //avformat_open_inputに渡すオプション
 
-    uint8_t                  *inputBuffer;           //入力バッファ
+    AVIOContext              *inputIO;               // キュー入力専用。AVFormatContextは所有しない
 
     AVDemuxFormat();
     ~AVDemuxFormat();
@@ -132,7 +132,8 @@ public:
     TSReplaceVideo(std::shared_ptr<RGYLog> log);
     virtual ~TSReplaceVideo();
     std::vector<int> getAVReaderStreamIndex(AVMediaType type);
-    RGY_ERR initAVReader(const tstring& videofile, RGYQueueBuffer *inputQueue, const tstring& inputFormat, const int vidStreamID);
+    RGY_ERR initAVReader(const tstring& videofile, RGYQueueBuffer *inputQueue, const tstring& inputFormat,
+        const RGYService *service = nullptr);
     std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> getSample();
     RGYTSStreamType getVideoStreamType() const;
 
@@ -195,7 +196,8 @@ protected:
     std::deque<std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> m_packets;
     int64_t m_firstPTSFrame;              //最初のフレームのpts
     int64_t m_lastDTS; // 直前の映像パケットのDTS
-    int64_t m_firstPTSVideoAudioStreams;  //全ストリームの最初のpts
+    int64_t m_firstPTSVideoAudioStreams;  // 対象サービスの映像・音声の最初のPTS
+    std::vector<int> m_timestampPids;     // 元TSの事前解析時だけ使用
     RGYQueueBuffer *m_inputQueue;
 };
 
