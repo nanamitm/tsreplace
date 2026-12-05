@@ -75,6 +75,8 @@
     <FFmpegTriplet Condition="'$(Platform)'=='Win32'">x86-windows-static</FFmpegTriplet>
     <FFmpegStaticRoot Condition="'$(FFmpegStaticRoot)'==''">$(MSBuildThisFileDirectory)..\work\vcpkg-installed\$(FFmpegTriplet)</FFmpegStaticRoot>
     <FFmpegStaticSubdir Condition="'$(Configuration)'=='Debug'">debug\</FFmpegStaticSubdir>
+    <FFmpegVplLibrary>vpl.lib</FFmpegVplLibrary>
+    <FFmpegVplLibrary Condition="'$(Configuration)'=='Debug'">vpld.lib</FFmpegVplLibrary>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <OutDir>$(SolutionDir)_build\$(Platform)\$(Configuration)\</OutDir>
@@ -105,7 +107,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;$(FFmpegVplLibrary);ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <Manifest>
@@ -148,7 +150,7 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;$(FFmpegVplLibrary);ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <Manifest>
@@ -180,7 +182,7 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;$(FFmpegVplLibrary);ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <Manifest>
@@ -224,7 +226,7 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>avformat.lib;avfilter.lib;avcodec.lib;swscale.lib;avutil.lib;openh264.lib;$(FFmpegVplLibrary);ws2_32.lib;secur32.lib;bcrypt.lib;ncrypt.lib;crypt32.lib;ole32.lib;oleaut32.lib;uuid.lib;strmiids.lib;mfplat.lib;mfuuid.lib;mf.lib;mfreadwrite.lib;dxva2.lib;d3d11.lib;d3d12.lib;dxgi.lib;vfw32.lib;shlwapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <Manifest>
@@ -335,7 +337,7 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
     </ResourceCompile>
   </ItemGroup>
   <Target Name="CheckStaticFFmpeg" BeforeTargets="ClCompile">
-    <Error Condition="!Exists('$(FFmpegStaticRoot)\include\libavcodec\avcodec.h') Or !Exists('$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib\avcodec.lib')" Text="Static FFmpeg is missing. Run Write_TSReplac\prepare-ffmpeg.ps1 or set /p:FFmpegStaticRoot=..." />
+    <Error Condition="!Exists('$(FFmpegStaticRoot)\include\libavcodec\avcodec.h') Or !Exists('$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib\avcodec.lib') Or !Exists('$(FFmpegStaticRoot)\$(FFmpegStaticSubdir)lib\$(FFmpegVplLibrary)')" Text="Static FFmpeg is missing. Run Write_TSReplac\prepare-ffmpeg.ps1 or set /p:FFmpegStaticRoot=..." />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

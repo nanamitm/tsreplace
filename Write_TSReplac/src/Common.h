@@ -35,16 +35,25 @@ inline NativeString readEncoderOptions() {
     auto value = readSetting(TSR_T("EncoderOptions"), TSR_T(""));
     return value.empty() ? NativeString(defaultEncoderOptions) : value;
 }
-// Values of BuiltinEncoder, in the order of BuiltinBackend. Anything else means auto.
-constexpr const NativeChar* backendNames[] = {TSR_T("auto"), TSR_T("nvenc"), TSR_T("amf"), TSR_T("cpu"),
-#ifndef _WIN32
-    TSR_T("vaapi"),
+// Values of BuiltinEncoder on this platform, in the order of the settings dialog. Anything else means auto.
+struct BackendName { BuiltinBackend backend; const NativeChar* name; };
+constexpr BackendName backendNames[] = {{BuiltinBackend::Auto, TSR_T("auto")}, {BuiltinBackend::Nvenc, TSR_T("nvenc")},
+    {BuiltinBackend::Amf, TSR_T("amf")},
+#ifdef _WIN32
+    {BuiltinBackend::Qsv, TSR_T("qsv")},
+#else
+    {BuiltinBackend::Vaapi, TSR_T("vaapi")},
 #endif
-};
+    {BuiltinBackend::Cpu, TSR_T("cpu")}};
+inline const NativeChar* backendName(BuiltinBackend backend) {
+    for (const auto& entry : backendNames)
+        if (entry.backend == backend) return entry.name;
+    return backendNames[0].name;
+}
 inline BuiltinBackend readBackend() {
     const auto value = readSetting(TSR_T("BuiltinEncoder"), TSR_T(""));
-    for (size_t i = 0; i < std::size(backendNames); ++i)
-        if (sameText(value, backendNames[i])) return static_cast<BuiltinBackend>(i);
+    for (const auto& entry : backendNames)
+        if (sameText(value, entry.name)) return entry.backend;
     return BuiltinBackend::Auto;
 }
 inline fs::path resolve(const NativeString& value) {

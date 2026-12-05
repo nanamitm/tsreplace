@@ -359,7 +359,8 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
 
     fallback = "no GPU encoder is available, using the CPU instead"
     backends = {"nvenc": "Encoder: h264_nvenc", "amf": "Encoder: h264_amf"}
-    if not WINDOWS: backends["vaapi"] = "Encoder: h264_vaapi"
+    if WINDOWS: backends["qsv"] = "Encoder: h264_qsv"
+    else: backends["vaapi"] = "Encoder: h264_vaapi"
     target, log = record("cpu", sources[0], BuiltinEncoder="cpu")
     assert on_cpu(log) and not any(name.upper() in log for name in backends), log
     # Asking for one GPU encoder either uses exactly that one or fails the recording.
@@ -403,11 +404,12 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
         assert backends[available[0]] in log if available else on_cpu(log), log
         validate(ffmpeg, sources[0], target)
     # NVENC and AMF cannot encode pictures this small, which must also reach the fallback.
+    # QSV and VAAPI may encode them.
     small = runtime / "small.ts"
     run([ffmpeg, "-v", "error", "-y", "-i", sources[0], "-map", "0:v", "-map", "0:a", "-c:a", "copy", "-vf", "scale=96:32",
          "-c:v", "mpeg2video", "-b:v", "5M", "-mpegts_service_id", "101", "-f", "mpegts", small])
     target, log = record("small", small, BuiltinEncoder="auto")
-    assert fallback in log and on_cpu(log) or "vaapi" in available and backends["vaapi"] in log, log
+    assert fallback in log and on_cpu(log) or any(name in available and backends[name] in log for name in ("qsv", "vaapi")), log
     assert video_pts(ffmpeg, small) == video_pts(ffmpeg, target)
     # Every encoder must describe the colors as the input does, including when it does not describe them.
     for color in ("bt709", "smpte170m", "unknown"):

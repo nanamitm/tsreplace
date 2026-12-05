@@ -48,24 +48,25 @@ DarkMode=2
 
 wwwcと同じ`darkmodelib`をDLLへ静的リンクし、タイトルバー、入力欄、ボタン、チェックボックス、メッセージボックスなどを配色します。テーマの適用は設定画面とその所有ダイアログに限定します。TVTest/EDCB全体の表示モードやWindows設定は変更しません。共通コントロールv6の有効化も設定画面の呼び出し中だけ行います。参照先のシェル部品はWindows側のテーマ設定にも依存します。
 
-`EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、H.264へ圧縮します。圧縮には既定でNVENC（NVIDIA GPU）かAMF（AMD GPU・APU）を使い、どちらも使えなければOpenH264（CPU）を使います。`BuiltinEncoder`で固定もできます。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。エンコードは画面を最大4分割して並列に処理します（`BuiltinThreads=1`では分割しません）。OpenH264で実時間に間に合うかどうかはCPUと映像によります。間に合わない場合は入力キューが満杯になり録画が失敗するため、NVENCかAMFが使えるPCで録画するか、`EncoderPath`でハードウェアエンコーダを使用してください。
+`EncoderPath`が空なら、内蔵FFmpegでデコード・必要に応じたyadifインタレ解除を行い、H.264へ圧縮します。圧縮には既定でNVENC（NVIDIA GPU）、AMF（AMD GPU・APU）、QSV（Intel GPU）を使い、いずれも使えなければOpenH264（CPU）を使います。`BuiltinEncoder`で固定もできます。目標映像ビットレートは既定4,000 kbit/s、GOP60、フレームスキップは無効です。出力は8bit YUV420Pプログレッシブです。`BuiltinThreads=0`はデコード・フィルター・エンコードの各段にCPUに応じて最大8スレッドを設定します。明示指定は最大16です。エンコードは画面を最大4分割して並列に処理します（`BuiltinThreads=1`では分割しません）。OpenH264で実時間に間に合うかどうかはCPUと映像によります。間に合わない場合は入力キューが満杯になり録画が失敗するため、NVENC・AMF・QSVのいずれかが使えるPCで録画するか、`EncoderPath`でハードウェアエンコーダを使用してください。
 
-`BuiltinEncoder`の値は次の4つです。GUIでは「処理方式」で選びます。
+`BuiltinEncoder`の値は次の5つです。GUIでは「処理方式」で選びます。
 
 | 値 | 動作 |
 | --- | --- |
-| `auto`（既定） | NVENC、AMF、OpenH264の順に試し、最初に使えたものを使用 |
+| `auto`（既定） | NVENC、AMF、QSV、OpenH264の順に試し、最初に使えたものを使用 |
 | `nvenc` | NVENCだけを使用。使えなければ録画は失敗 |
 | `amf` | AMFだけを使用。使えなければ録画は失敗 |
+| `qsv` | QSVだけを使用。使えなければ録画は失敗 |
 | `cpu` | OpenH264を使用 |
 
 値がない場合や上記以外の値は`auto`として扱います。どのPCでも同じエンコーダにしたい場合は`cpu`を指定してください。
 
-- NVENCには対応するNVIDIA GPU、AMFにはH.264エンコード機能を持つAMDのGPUまたはAPUと、それぞれ組み込んだFFmpegが必要とする版以降のドライバーが必要です。ドライバーのDLLは使用時に読み込むため、GPUのないPCでも同じHostが動作します。
+- NVENCには対応するNVIDIA GPU、AMFにはH.264エンコード機能を持つAMDのGPUまたはAPU、QSVにはIntelの内蔵GPU・Arcと、それぞれ組み込んだFFmpegが必要とする版以降のドライバーが必要です。ドライバーのDLLは使用時に読み込むため、GPUのないPCでも同じHostが動作します。QSVはoneVPLのディスパッチャーをHostへ静的リンクし、実行時にIntelのドライバーが提供するランタイムを使います。NVIDIAなど別のGPUと併用しているPCでも、Intel GPUが有効であれば使えます。
 - `auto`の切り替えは、録画開始時にGPUのエンコーダを使えなかった場合（GPUなし、ドライバーが古い、同時エンコード数の上限、対応外の映像サイズなど）だけです。開始時に灰色の画像を4フレーム試しに圧縮し、結果が返ることまで確認します。それまでの入力はキューに残るため、映像は失われません。録画の途中でGPUのエンコーダが失敗した場合は切り替えず、録画は失敗になります。
 - 実際に使ったエンコーダと切り替えの理由は`.tsreplace.log`に、FFmpegの詳しいエラーは`.core.log`に記録します。
-- NVENCとAMFが担当するのは圧縮だけです。デコードとインタレ解除はCPUで行います。`BuiltinThreads`はその2つに適用されます。
-- `BuiltinBitrateKbps`は平均の目標値です。NVENCとAMFでは瞬間的に最大2倍まで使います。
+- NVENC・AMF・QSVが担当するのは圧縮だけです。デコードとインタレ解除はCPUで行います。`BuiltinThreads`はその2つに適用されます。
+- `BuiltinBitrateKbps`は平均の目標値です。NVENC・AMF・QSVでは瞬間的に最大2倍まで使います。
 - 色情報（原色・伝達特性・マトリクス）は、どのエンコーダでも入力映像の記述を引き継ぎます。
 
 QSVEncCを使用する例:
@@ -157,7 +158,7 @@ Windows、Visual Studio C++、CMake、Windows SDKが必要です。
 .\Write_TSReplac\build.ps1 -Architecture x64
 ```
 
-`-Architecture x86`も用意しています。静的ライブラリは`work/vcpkg-installed/<architecture>-windows-static`です。別の場所は`-FFmpegRoot`で指定できます。FFmpegの`core,avcodec,avformat,avfilter,swscale,openh264,nvcodec,amf`を使用し、GPL/nonfree/x264は有効にしません。
+`-Architecture x86`も用意しています。静的ライブラリは`work/vcpkg-installed/<architecture>-windows-static`です。別の場所は`-FFmpegRoot`で指定できます。FFmpegの`core,avcodec,avformat,avfilter,swscale,openh264,nvcodec,amf,qsv`を使用し、GPL/nonfree/x264は有効にしません。
 
 出力は`Write_TSReplac/build/<architecture>/Release/`のDLL、Host.exe、単体CLIのtsreplace.exeです。CMakeはバージョンヘッダーのフォールバックも生成するため、上流の事前ビルドスクリプトは不要です。
 
@@ -169,7 +170,7 @@ CTestは実際のDLL/Hostを使い、ABI、並列コントロール、ファイ�
 python scripts/test_recording_host.py --plugin <Write_TSReplac.dll> --host <TSReplacHost.exe> --ffmpeg <検証用ffmpeg.exe>
 ```
 
-プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、データ放送の保存・除去を切り替えられること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。GPUを隠した状態での`auto`の切り替えも確認し、NVENCやAMFが使えるPCではその出力も検証します。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
+プログレッシブ/インタレース入力各240フレームのPTS、音声2PIDのTSバイト一致、全体デコード、並列録画、停止と次の録画、DLL解放・呼び出し元終了後の完了、外部エンコーダ、終了タイムアウトに加え、データ破損・PTSの逆行・解像度変更を含む入力でも保存が続くこと、H.264/HEVC入力がパススルーで元のTSとバイト一致すること、パススルー無効時に正しく再エンコードされること、データ放送の保存・除去を切り替えられること、1440×1080インタレースのMPEG-2を実時間より速く圧縮できることを確認します（検証用FFmpegにlibx264とlibx265が必要です）。GPUを隠した状態での`auto`の切り替えも確認し、NVENC・AMF・QSVが使えるPCではその出力も検証します。実放送での長時間録画、放送途中の構成変更、GPU外部エンコーダの実機動作は別途確認が必要です。
 
 ## Linux版
 
@@ -218,7 +219,7 @@ BuiltinBitrateKbps=4000
 
 - `HostPath`と`EncoderPath`の相対パスは、INIではなく`Write_TSReplac.so`のあるフォルダーが基準です。`HostPath`の既定は`TSReplacHost`です。
 - `EncoderOptions`と`TsreplaceOptions`の引用符は、シェルと同じ規則（`'…'`、`"…"`、`\`）で解釈します。変数やワイルドカードは展開しません。
-- `BuiltinEncoder`では`vaapi`（VAAPIだけを使用。使えなければ録画は失敗）も指定できます。`auto`はNVENC、AMF、VAAPI、CPUの順に試します。VAAPIもNVENCと同じく圧縮だけを担当し、瞬間的に`BuiltinBitrateKbps`の最大2倍まで使います。
+- `BuiltinEncoder`では`vaapi`（VAAPIだけを使用。使えなければ録画は失敗）も指定できます。`auto`はNVENC、AMF、VAAPI、CPUの順に試します。VAAPIもNVENCと同じく圧縮だけを担当し、瞬間的に`BuiltinBitrateKbps`の最大2倍まで使います。`qsv`はWindows版だけの値で、Linux版では`auto`として扱います（IntelのGPUはVAAPIで使います）。
 - `VaapiDevice`は、VAAPIで使うデバイス（例: `/dev/dri/renderD128`）です。空（既定）なら`/dev/dri/renderD128`から順に試し、最初に圧縮できたものを使います。GPUが複数あるPCで固定したい場合に指定してください。
 - `DarkMode`はありません。`BuiltinEncoder=amf`は、AMFを組み込んだFFmpegでなければ録画に失敗します。
 - 環境変数`WRITE_TSREPLAC_INI`で、別のINIを指定できます（動作確認用）。
@@ -251,4 +252,4 @@ WSL2のUbuntu 24.04（FFmpeg 6.1、NVIDIA RTX A4000）と、Debian 13（Proxmox 
 
 ## ライセンス
 
-本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clause、NVENC用のヘッダー（nv-codec-headers）とAMFのヘッダーはMITです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。Linux版はFFmpegを同梱せず、各環境のライブラリとそのライセンスに従います。Windows版の静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264ソース、vcpkgポートと再ビルド手順をまとめます。
+本プラグインとtsreplace本体はMIT、FFmpegはLGPL-2.1-or-later、OpenH264はBSD-2-Clause、NVENC用のヘッダー（nv-codec-headers）とAMFのヘッダー、QSV用のoneVPLディスパッチャー（libvpl）はMITです。GUIのdarkmodelibはMPL-2.0（一部MIT）で、対応ソース・変更点・各ライセンスを`third_party/darkmodelib`に収録しています。Linux版はFFmpegを同梱せず、各環境のライブラリとそのライセンスに従います。Windows版の静的リンクしたHostを配布する際は対応ソースと再リンク手順、各ライセンスを同梱・提供してください。`package_sources.py`はアプリケーションソース、FFmpeg/OpenH264/libvplソース、vcpkgポートと再ビルド手順をまとめます。
