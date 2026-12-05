@@ -124,12 +124,16 @@ int wmain() {
             values.darkMode = mode; values.save();
             check(SettingsValues::load().darkMode == mode, "theme mode round trip");
         }
-        for (auto backendMode : {BuiltinBackend::Auto, BuiltinBackend::Cpu, BuiltinBackend::Amf, BuiltinBackend::Nvenc}) {
+        for (auto backendMode : {BuiltinBackend::Auto, BuiltinBackend::Cpu, BuiltinBackend::Amf, BuiltinBackend::Qsv, BuiltinBackend::Nvenc}) {
             values.backend = backendMode; values.save();
             check(SettingsValues::load().backend == backendMode && Config().builtin.backend == backendMode, "built-in encoder round trip");
         }
         WritePrivateProfileStringW(L"SET", L"BuiltinEncoder", L"NVENC", iniPath().c_str());
         check(readBackend() == BuiltinBackend::Nvenc, "built-in encoder is case insensitive");
+        WritePrivateProfileStringW(L"SET", L"BuiltinEncoder", L"qsv", iniPath().c_str());
+        check(readBackend() == BuiltinBackend::Qsv, "built-in encoder qsv");
+        WritePrivateProfileStringW(L"SET", L"BuiltinEncoder", L"vaapi", iniPath().c_str());
+        check(readBackend() == BuiltinBackend::Auto, "vaapi is Linux only and means auto on Windows");
         WritePrivateProfileStringW(L"SET", L"BuiltinEncoder", L"unknown", iniPath().c_str());
         check(readBackend() == BuiltinBackend::Auto, "unknown built-in encoder means auto");
         WritePrivateProfileStringW(L"SET", L"DarkMode", L"999", iniPath().c_str());

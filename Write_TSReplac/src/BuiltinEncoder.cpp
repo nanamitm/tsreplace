@@ -212,6 +212,9 @@ struct Pipeline {
         // The input waits in the queue while the encoder is chosen, so a fallback here loses no video.
         if (settings.backend == BuiltinBackend::Auto) {
             constexpr BuiltinBackend candidates[] = {BuiltinBackend::Nvenc, BuiltinBackend::Amf,
+#ifdef _WIN32
+                BuiltinBackend::Qsv,
+#endif
 #ifdef __linux__
                 BuiltinBackend::Vaapi,
 #endif
@@ -263,7 +266,8 @@ struct Pipeline {
         verify(avcodec_parameters_copy(parameters, colorTags->par_out), "copy color tag output parameters");
     }
     static const char* backendName(BuiltinBackend backend) {
-        return backend == BuiltinBackend::Nvenc ? "NVENC" : backend == BuiltinBackend::Amf ? "AMF" : "VAAPI";
+        return backend == BuiltinBackend::Nvenc ? "NVENC" : backend == BuiltinBackend::Amf ? "AMF" :
+            backend == BuiltinBackend::Qsv ? "QSV" : "VAAPI";
     }
     // Leaves encoder null on failure.
     int openEncoder(BuiltinBackend backend, AVRational fps) {
@@ -362,7 +366,8 @@ struct Pipeline {
     }
     int openContext(BuiltinBackend backend, AVRational fps) {
         const auto* codec = avcodec_find_encoder_by_name(backend == BuiltinBackend::Nvenc ? "h264_nvenc" :
-            backend == BuiltinBackend::Amf ? "h264_amf" : backend == BuiltinBackend::Vaapi ? "h264_vaapi" : "libopenh264");
+            backend == BuiltinBackend::Amf ? "h264_amf" : backend == BuiltinBackend::Qsv ? "h264_qsv" :
+            backend == BuiltinBackend::Vaapi ? "h264_vaapi" : "libopenh264");
         // Debian and Ubuntu build FFmpeg with x264 instead.
         const bool x264 = !codec && backend == BuiltinBackend::Cpu && (codec = avcodec_find_encoder_by_name("libx264"));
         if (!codec) return AVERROR_ENCODER_NOT_FOUND;
@@ -401,6 +406,15 @@ struct Pipeline {
             verify(av_opt_set_int(encoder->priv_data, "filler_data", 0, 0), "disable AMF filler data");
             // FFmpeg ignores AVCodecContext::max_b_frames for AMF.
             verify(av_opt_set_int(encoder->priv_data, "bf", 0, 0), "disable AMF B-frames");
+        } else if (backend == BuiltinBackend::Qsv) {
+            // Frames in system memory: FFmpeg opens its own session on the Intel GPU and uploads them.
+            // A bit rate with a higher maximum selects VBR.
+            encoder->pix_fmt = AV_PIX_FMT_NV12;
+            verify(av_opt_set(encoder->priv_data, "preset", "medium", 0), "set QSV preset");
+            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set QSV profile");
+            // Key frames at fixed distances, as the other encoders make them.
+            verify(av_opt_set_int(encoder->priv_data, "adaptive_i", 0, 0), "disable QSV adaptive I-frames");
+            verify(av_opt_set_int(encoder->priv_data, "adaptive_b", 0, 0), "disable QSV adaptive B-frames");
         } else if (backend == BuiltinBackend::Vaapi) {
             encoder->pix_fmt = AV_PIX_FMT_VAAPI;
             encoder->hw_frames_ctx = av_buffer_ref(surfaces);

@@ -85,6 +85,7 @@ jobs:
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/openh264/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/ffnvcodec/copyright
             work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/amd-amf/copyright
+            work/vcpkg-installed/${{ matrix.architecture }}-windows-static/share/libvpl/copyright
 
   linux:
     runs-on: ubuntu-24.04

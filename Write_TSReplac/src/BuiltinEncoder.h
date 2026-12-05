@@ -3,8 +3,9 @@
 #include <functional>
 #include <string>
 
-// Auto tries NVENC, AMF, VAAPI (Linux only) and then the CPU. The settings dialog on Windows uses this order.
-enum class BuiltinBackend { Auto, Nvenc, Amf, Cpu, Vaapi };
+// Auto tries NVENC, AMF, QSV (Windows only), VAAPI (Linux only) and then the CPU.
+// The values are not stored anywhere: the INI and the settings dialog use names (see Common.h).
+enum class BuiltinBackend { Auto, Nvenc, Amf, Cpu, Vaapi, Qsv };
 struct BuiltinEncoderSettings {
     BuiltinBackend backend = BuiltinBackend::Auto;
     int bitrateKbps = 4000;
