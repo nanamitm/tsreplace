@@ -143,6 +143,16 @@ def pmt_section(version, pcr_pid, streams, program=101, program_info=b""):
     return psi_section(2, program, version, body)
 
 
+def es_entries(section):
+    """PMTのESの記述を、PIDごとに出現順で返す。"""
+    entries, pos = {}, 12 + ((section[10] & 15) << 8 | section[11])
+    while pos + 5 <= len(section) - 4:
+        length = 5 + ((section[pos + 3] & 15) << 8 | section[pos + 4])
+        entries[(section[pos + 1] & 31) << 8 | section[pos + 2]] = section[pos:pos + length]
+        pos += length
+    return entries
+
+
 def pmt_packet(counter, version, pcr_pid, streams):
     return psi_packets(PMT, counter, pmt_section(version, pcr_pid, streams))[0]
 
@@ -248,6 +258,37 @@ class Tester:
             assert selected and all(s[12] == 0x1b for s in selected)
             assert preserved == ([other] * len(selected) if flags else [])
 
+    def test_single_service_psi(self):
+        """1サービスの録画では、PATを入力のまま出力し、PMTは置き換える映像とPCRのPID以外を変えない。"""
+        output = self.replace(self.source)
+        assert [p for p in output.packets if pid(p) == 0] == [p for p in self.source if pid(p) == 0]
+        before, after = list(psi_sections(self.source, PMT)), list(psi_sections(output.packets, PMT))
+        assert len(set(before)) == 1 and len(set(after)) == 1 and len(after) == len(before)
+        before, after = before[0], after[0]
+        assert after[3:8] == before[3:8]  # program_number、version、section_number
+        info = 12 + ((before[10] & 15) << 8 | before[11])
+        assert after[10:info] == before[10:info]
+        old, new = es_entries(before), es_entries(after)
+        assert list(new) == list(old) and new[AUDIO] == old[AUDIO] and new[VIDEO][0] == 0x1b
+
+    def test_shared_pmt_preroll(self):
+        """PMTのPIDを共有し、対象でないprogramのPMTが先に届いても、プリロールには対象のPMTを使う。"""
+        source, counter = [], 0
+        other = pmt_section(7, 0x201, [(2, 0x201, b"")], program=102)
+        selected = pmt_section(0, VIDEO, [(2, VIDEO, b""), (15, AUDIO, b"")])
+        for packet in self.source:
+            if pid(packet) == 0:
+                source += psi_packets(0, packet[3] & 15, pat_section(0, [(101, PMT), (102, PMT)]))
+            elif pid(packet) == PMT:
+                source += psi_packets(PMT, counter, other + selected)
+                counter += 1
+            else:
+                source.append(packet)
+        output = self.replace(source, "--preserve-other-services", "--startup-preroll", "200")
+        programs = [int.from_bytes(s[3:5], "big") for s in psi_sections(output.packets, PMT)]
+        assert programs[:10] == [101] * 10, programs[:12]
+        assert 102 in programs
+
     def test_fragmented_pmt_update(self):
         source, counter, updated = [], 0, False
         for index, packet in enumerate(self.source):
@@ -286,6 +327,9 @@ class Tester:
             output = self.replace(source, *flags)
             pats = list(psi_sections(output.packets, 0))
             assert pats and max(len(s) for s in pats) == (20 if flags else 16)
+            # 入力のPAT (version 0) の後、作り直したPATはversionを1つだけ上げる
+            versions = [s[5] >> 1 & 31 for s in pats]
+            assert versions == sorted(versions) and set(versions) == {0, 1}, versions
             assert any(pid(p) == PMT + 1 for p in output.packets) == bool(flags)
             assert any(pid(p) == 0x201 for p in output.packets) == bool(flags)
 

@@ -27,7 +27,77 @@ static void table(std::vector<uint8_t>& data, int pid, int length, int cc) {
         pos += n; data.insert(data.end(), packet.begin(), packet.end());
     }
 }
+static std::vector<uint8_t> pmtSection(int program, int length) {
+    std::vector<uint8_t> section(length, 0);
+    section[0] = 2;
+    section[1] = uint8_t(0xb0 | ((length - 3) >> 8));
+    section[2] = (length - 3) & 255;
+    section[3] = uint8_t(program >> 8);
+    section[4] = program & 255;
+    return section;
+}
+static std::array<uint8_t, 188> psiPacket(int pid, int cc, const std::vector<std::vector<uint8_t>>& sections) {
+    std::array<uint8_t, 188> packet;
+    packet.fill(0xff);
+    packet[0] = 0x47; packet[1] = uint8_t(0x40 | (pid >> 8));
+    packet[2] = pid & 255; packet[3] = 0x10 | (cc & 15); packet[4] = 0;
+    size_t pos = 5;
+    for (const auto& section : sections) {
+        std::copy(section.begin(), section.end(), packet.begin() + pos);
+        pos += section.size();
+    }
+    return packet;
+}
+static std::array<uint8_t, 188> withoutCC(std::array<uint8_t, 188> packet) {
+    packet[3] &= 0xf0; // CCはプリロールで書き換えられる
+    return packet;
+}
+static std::vector<std::array<uint8_t, 188>> pmtPackets(const std::vector<uint8_t>& lead) {
+    std::vector<std::array<uint8_t, 188>> packets;
+    for (size_t i = 0; i < lead.size(); i += 188) {
+        if (((lead[i + 1] & 31) << 8 | lead[i + 2]) != 0x101) continue;
+        std::array<uint8_t, 188> packet;
+        std::copy_n(lead.data() + i, 188, packet.begin());
+        packets.push_back(withoutCC(packet));
+    }
+    return packets;
+}
+// PMTのPIDを複数のサービスが共有し、対象でないprogramのPMTが先に届く場合
+static void testSharedPMTPID() {
+    std::array<uint8_t, 188> clock;
+    clock.fill(0xff);
+    clock[0]=0x47;clock[1]=1;clock[2]=0;clock[3]=0x20;clock[4]=7;clock[5]=0x10;clock[6]=1;
+    std::vector<uint8_t> pat;
+    table(pat, 0, 16, 0);
+    const auto other = pmtSection(102, 40), target = pmtSection(101, 60);
+    const auto first = psiPacket(0x101, 0, {other}), second = psiPacket(0x101, 1, {target});
+    const auto both = psiPacket(0x101, 0, {other, target}); // 2つのPMTが1つのパケットに入る
+    std::vector<uint8_t> separate = pat, packed = pat;
+    using Packets = std::initializer_list<const std::array<uint8_t, 188>*>;
+    for (const auto *packet : Packets{&first, &second, &clock}) separate.insert(separate.end(), packet->begin(), packet->end());
+    for (const auto *packet : Packets{&both, &clock}) packed.insert(packed.end(), packet->begin(), packet->end());
+
+    const std::pair<const std::vector<uint8_t>*, std::array<uint8_t, 188>> cases[] = {
+        { &separate, withoutCC(second) }, { &packed, withoutCC(both) } };
+    for (const auto& test : cases) {
+        const auto raw = tsrMakeStartupPreroll(*test.first, 0x101, 0x100, 100, 101);
+        int lastCC = -1;
+        for (size_t i = 0; i < raw.size(); i += 188) {
+            if (((raw[i + 1] & 31) << 8 | raw[i + 2]) == 0x101) lastCC = raw[i + 3] & 15;
+        }
+        // 元の出力の最初のPMTパケット (CC 0) へ連続させる
+        check(lastCC == 15, "Shared PMT PID preroll must continue into the first original PMT packet");
+        const auto lead = pmtPackets(raw);
+        check(lead.size() == 5, "Shared PMT PID must repeat one PMT packet per table");
+        check(std::all_of(lead.begin(), lead.end(), [&](const auto& packet) { return packet == test.second; }),
+              "Shared PMT PID must use the selected program");
+        check(tsrMakeStartupPreroll(*test.first, 0x101, 0x100, 100, 103).empty(), "Missing program PMT must not emit preroll");
+    }
+    const auto any = pmtPackets(tsrMakeStartupPreroll(separate, 0x101, 0x100, 100));
+    check(any.size() == 5 && any[0] == withoutCC(first), "Without a program number the first PMT is used");
+}
 int main() {
+    testSharedPMTPID();
     constexpr int64_t mask = (int64_t(1) << 33) - 1;
     for (const auto first : {int64_t(45000), mask - 45000, int64_t(7323214731)}) {
         for (const int duration : {20, 960, 1281, 1600, 60000}) {

@@ -284,6 +284,7 @@ protected:
     void updatePcrPID();
     RGY_ERR writeReplacedPCR(const uint64_t pcr);
     RGY_ERR writeReplacedPAT(const RGYTS_PAT *pat);
+    RGY_ERR writePAT(RGYTSPacket *packet, const RGYTS_PAT *pat);
     RGY_ERR writePMTSection(const uint8_t *section, size_t length, int pid);
     RGY_ERR writeReplacedPMT(const RGYTS_PSI& psi, int pid);
     RGY_ERR writePMTs(RGYTSPacket *packet, const RGYTSDemuxResult& result, bool pcrPidChanged);
@@ -357,6 +358,7 @@ protected:
     bool m_startupPrerollPending;
     int m_startupPrerollMs;
     uint16_t m_startupPmtPID;
+    int m_startupProgramNumber; // プリロールに使うPMTのprogram_number
     uint16_t m_startupPcrPID;
     size_t m_outputBlockSize; // ファイル出力をまとめる単位
     bool m_outputIsPipe; // 出力先が標準出力かどうか
@@ -388,6 +390,7 @@ protected:
     std::unordered_map<int, std::vector<uint8_t>> m_lastPmts; // program_number ごとの出力セクション
     std::unique_ptr<TSReplaceVideo> m_videoReplace; // 置き換え対象の動画の読み込み用
     uint8_t m_patCounter; // 出力PATのカウンタ
+    int m_patVersionOut; // 直前に出力したPATのversion (未出力なら-1)
     struct PMTOutput {
         uint8_t counter = 0;
         bool repacketize = false;

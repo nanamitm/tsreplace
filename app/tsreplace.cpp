@@ -1157,6 +1157,7 @@ TSReplace::TSReplace() :
     m_startupPrerollPending(false),
     m_startupPrerollMs(TSR_STARTUP_PREROLL_DEFAULT_MS),
     m_startupPmtPID(0),
+    m_startupProgramNumber(-1),
     m_startupPcrPID(0),
     m_outputBlockSize(1 * 1024 * 1024),
     m_outputIsPipe(false),
@@ -1182,6 +1183,7 @@ TSReplace::TSReplace() :
     m_lastPmts(),
     m_videoReplace(),
     m_patCounter(0),
+    m_patVersionOut(-1),
     m_pmtOutputs(),
     m_vidCounter(0),
     m_ptswrapOffset(0),
@@ -1754,7 +1756,7 @@ RGY_ERR TSReplace::flushOutputBuffer() {
 RGY_ERR TSReplace::writePacket(RGYTSPacket *pkt) {
     if (m_startupPrerollPending) {
         m_startupOutput.insert(m_startupOutput.end(), pkt->data(), pkt->data() + pkt->datasize());
-        auto preroll = tsrMakeStartupPreroll(m_startupOutput, m_startupPmtPID, m_startupPcrPID, m_startupPrerollMs);
+        auto preroll = tsrMakeStartupPreroll(m_startupOutput, m_startupPmtPID, m_startupPcrPID, m_startupPrerollMs, m_startupProgramNumber);
         // 完全なPSI/PCRがない場合はバッファ量に上限を設け、保持した出力を欠落させずに書き出す。
         if (preroll.empty() && m_startupOutput.size() < 1024 * 1024) return RGY_ERR_NONE;
         m_startupPrerollPending = false;
@@ -2079,7 +2081,9 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
     buf[1+2] = addNit ? 17 : 13;
     buf[1+3] = (uint8_t)(pat->transport_stream_id >> 8);
     buf[1+4] = (uint8_t)((pat->transport_stream_id) & 0xff);
-    buf[1+5] = m_lastPat.size() > 6 ? m_lastPat[6] : (uint8_t)pat->version_number;
+    // 出力中のPATのversionを基準にする。最初の出力だけは入力のversionをそのまま使う
+    int version = m_patVersionOut >= 0 ? m_patVersionOut : (pat->version_number & 0x1f);
+    buf[1+5] = (uint8_t)(0xc1 | (version << 1));
 
     auto add_program = [&buf](const RGYTS_PMT_PID *pmt_pid) {
         buf.push_back((uint8_t)(pmt_pid->program_number >> 8));
@@ -2100,7 +2104,11 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
         && std::equal(buf.begin(), buf.end(), m_lastPat.begin())) {
         buf.insert(buf.end(), m_lastPat.end() - 4, m_lastPat.end()); // copy CRC
     } else {
-        buf[6] = 0xc1 | (((buf[6] >> 1) + 1) & 0x1f) << 1; // Increment version number
+        if (m_patVersionOut >= 0) {
+            // 直前に出力したPATと内容が変わったので、versionを上げる
+            version = (version + 1) & 0x1f;
+            buf[6] = (uint8_t)(0xc1 | (version << 1));
+        }
         const uint32_t crc = calc_crc32(buf.data() + 1, static_cast<int>(buf.size() - 1));
         buf.push_back(crc >> 24);
         buf.push_back((crc >> 16) & 0xff);
@@ -2108,6 +2116,7 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
         buf.push_back(crc & 0xff);
         m_lastPat = buf;
     }
+    m_patVersionOut = version;
 
     RGYTSPacket pkt;
     pkt.packet.reserve(188);
@@ -2119,6 +2128,19 @@ RGY_ERR TSReplace::writeReplacedPAT(const RGYTS_PAT *pat) {
     pkt.packet.insert(pkt.packet.end(), buf.begin(), buf.end());
     pkt.packet.resize((pkt.packet.size() / 188 + 1) * 188, 0xff);
     return writePacket(&pkt);
+}
+
+// 他のサービスを残す場合と、PATが対象のサービスだけを載せている間は、入力のPATをそのまま出力する。
+// 一度作り直したら、versionを戻さないように作り直しを続ける。
+RGY_ERR TSReplace::writePAT(RGYTSPacket *packet, const RGYTS_PAT *pat) {
+    const bool onlySelected = m_lastPat.empty()
+        && std::count_if(pat->pmt.begin(), pat->pmt.end(), [](const auto& entry) { return entry.program_number != 0; }) == 1;
+    if (packet && (!m_removeNonTargetService || onlySelected)) {
+        if (packet->header.adaptation & 1) m_patCounter = packet->header.Counter;
+        m_patVersionOut = pat->version_number & 0x1f;
+        return writePacket(packet);
+    }
+    return writeReplacedPAT(pat);
 }
 
 RGY_ERR TSReplace::writeReplacedPMT(const RGYTS_PSI& psi, int pid) {
@@ -2880,6 +2902,7 @@ RGY_ERR TSReplace::restruct() {
     // PTS/DTSを移動せず、先頭のアクセス単位より前に時計付きのテーブルを送る。
     m_startupPrerollPending = m_startupPrerollMs > 0;
     m_startupPmtPID = m_demuxer->selectServiceID()->pmt_pid;
+    m_startupProgramNumber = m_demuxer->selectServiceID()->program_number;
     m_startupPcrPID = m_pcrPIDReplace ? m_pcrPIDReplace : m_demuxer->service()->pidPcr;
 
     const RGYTS_PAT *pat = nullptr;
@@ -3040,8 +3063,7 @@ RGY_ERR TSReplace::restruct() {
                 outputState = TSROutputState::Output;
                 m_outputStarted = true;
                 if (pat) {
-                    if (auto err = m_removeNonTargetService ? writeReplacedPAT(pat) : writePacket(patPacket.get());
-                        err != RGY_ERR_NONE) return err;
+                    if (auto err = writePAT(patPacket.get(), pat); err != RGY_ERR_NONE) return err;
                     if (const auto psi = m_demuxer->selectedPMT()) {
                         const auto selected = m_demuxer->selectServiceID();
                         if (auto err = writeReplacedPMT(*psi, selected->pmt_pid); err != RGY_ERR_NONE) return err;
@@ -3059,14 +3081,11 @@ RGY_ERR TSReplace::restruct() {
 
             if (ret.type == RGYTSPacketType::PAT) {
                 pat = m_demuxer->pat();
-                // Keep the original PAT in passthrough once it advertises just the selected program.
-                const bool passthroughPAT = m_passthroughVideo && m_lastPat.empty() && pat
-                    && std::count_if(pat->pmt.begin(), pat->pmt.end(), [](const auto& entry) { return entry.program_number != 0; }) == 1;
-                if (!m_removeNonTargetService || passthroughPAT) {
+                if (pat) {
+                    if (auto err = writePAT(tspkt.get(), pat); err != RGY_ERR_NONE) return err;
+                } else if (!m_removeNonTargetService) {
                     if (tspkt->header.adaptation & 1) m_patCounter = tspkt->header.Counter;
                     if (auto err = writePacket(tspkt.get()); err != RGY_ERR_NONE) return err;
-                } else if (pat) {
-                    if (auto err = writeReplacedPAT(pat); err != RGY_ERR_NONE) return err;
                 }
             } else if (ret.type == RGYTSPacketType::PMT) {
                 if (auto err = writePMTs(tspkt.get(), ret, previousPCRPID != m_pcrPIDReplace); err != RGY_ERR_NONE) return err;
