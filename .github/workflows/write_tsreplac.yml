@@ -12,6 +12,10 @@ on:
       - 'scripts/test_encoder_process.py'
       - 'scripts/test_host_watchdog.py'
       - 'scripts/test_replace_output.py'
+      - 'scripts/test_replace_reader.py'
+      - 'scripts/test_cut_list.py'
+      - 'scripts/test_tail_trim_audio.py'
+      - 'scripts/test_cli.py'
       - '.github/workflows/write_tsreplac.yml'
   pull_request:
     paths:
@@ -24,6 +28,10 @@ on:
       - 'scripts/test_encoder_process.py'
       - 'scripts/test_host_watchdog.py'
       - 'scripts/test_replace_output.py'
+      - 'scripts/test_replace_reader.py'
+      - 'scripts/test_cut_list.py'
+      - 'scripts/test_tail_trim_audio.py'
+      - 'scripts/test_cli.py'
       - '.github/workflows/write_tsreplac.yml'
   workflow_dispatch:
 
@@ -98,6 +106,30 @@ jobs:
         run: >-
           python3 scripts/test_encoder_process.py --tsreplace Write_TSReplac/build/linux/tsreplace
           --ffmpeg /usr/bin/ffmpeg --work-dir work/encoder-process-test
+      - name: Test command line options
+        run: >-
+          python3 scripts/test_cli.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/cli-test
+      - name: Test replacement output
+        run: >-
+          python3 scripts/test_replace_output.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/replace-output-test
+      - name: Test replacement stream reader
+        run: >-
+          python3 scripts/test_replace_reader.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/replace-reader-test
+      - name: Test cut lists and trims
+        run: >-
+          python3 scripts/test_cut_list.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/cut-list-test
+      - name: Test tail trim audio
+        run: >-
+          python3 scripts/test_tail_trim_audio.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/tail-trim-audio-test
+      - name: Test internal encoder EOF
+        run: >-
+          python3 scripts/test_internal_encoder_eof.py --tsreplace Write_TSReplac/build/linux/tsreplace
+          --ffmpeg /usr/bin/ffmpeg --work-dir work/encoder-eof-test
       - name: Test recordings with the CPU encoder
         run: >-
           python3 scripts/test_recording_host.py --plugin Write_TSReplac/build/linux/Write_TSReplac.so
