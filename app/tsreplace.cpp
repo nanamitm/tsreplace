@@ -552,6 +552,12 @@ RGY_ERR TSReplaceVideo::initAVReader(const tstring& videofile, RGYQueueBuffer *i
         av_dict_set(&m_Demux.format.formatOptions, "scan_all_pmts", "1", AV_DICT_DONT_OVERWRITE);
         scan_all_pmts_set = true;
     }
+    // FFmpeg's file protocol can take a Windows named pipe opened by name for a seekable file.
+    // avformat_find_stream_info then seeks to estimate the duration, and the data read
+    // meanwhile is gone: the replacement video loses its first frames, or all of them.
+    if (!m_inputQueue && rgy_path_is_windows_named_pipe(videofile)) {
+        av_dict_set(&m_Demux.format.formatOptions, "seekable", "0", 0);
+    }
     //ファイルのオープン
     int ret = 0;
     auto unopened = std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)>(

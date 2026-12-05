@@ -100,9 +100,25 @@ def record_child(runtime, source, output, may_fail=False):
     print(f"StopSave + DLL unload: stop_ms={elapsed * 1000:.1f}", flush=True)
 
 
+def frame_psnr(ffmpeg, first, first_index, second, second_index):
+    pick = "trim=start_frame={0}:end_frame={1},setpts=PTS-STARTPTS"
+    graph = f"[0:v]{pick.format(first_index, first_index + 1)}[a];[1:v]{pick.format(second_index, second_index + 1)}[b];[a][b]psnr"
+    result = subprocess.run([str(ffmpeg), "-hide_banner", "-i", str(first), "-i", str(second), "-filter_complex", graph, "-f", "null", "-"],
+                            capture_output=True, check=True).stderr.decode(errors="replace")
+    value = re.findall(r"average:(\S+)", result)[-1]
+    return float("inf") if value == "inf" else float(value)
+
+
+def aligned(ffmpeg, source, output, shift=60):
+    """Timestamps alone miss a picture shifted in time: the first output frame must show the first input frame."""
+    same, later = frame_psnr(ffmpeg, output, 0, source, 0), frame_psnr(ffmpeg, output, 0, source, shift)
+    assert same > later, f"video shifted: {output} frame 0 is closer to input frame {shift} ({later:.1f} dB) than to frame 0 ({same:.1f} dB)"
+
+
 def validate(ffmpeg, source, output):
     original, encoded = source.read_bytes(), output.read_bytes()
     assert video_pts(ffmpeg, source) == video_pts(ffmpeg, output), f"lost video timestamps: {output}"
+    aligned(ffmpeg, source, output)
     for pid in (0x101, 0x102):
         assert audio_packets(original, pid) == audio_packets(encoded, pid), f"changed audio {pid:#x}"
     run([ffmpeg, "-v", "error", "-xerror", "-i", output, "-map", "0:v", "-map", "0:a", "-f", "null", "-"], timeout=30)
@@ -411,6 +427,7 @@ def gpu_encoders(ffmpeg, host, runtime, sources):
     target, log = record("small", small, BuiltinEncoder="auto")
     assert fallback in log and on_cpu(log) or any(name in available and backends[name] in log for name in ("qsv", "vaapi")), log
     assert video_pts(ffmpeg, small) == video_pts(ffmpeg, target)
+    aligned(ffmpeg, small, target)
     # Every encoder must describe the colors as the input does, including when it does not describe them.
     for color in ("bt709", "smpte170m", "unknown"):
         source = runtime / f"color-{color}.ts"
