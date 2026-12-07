@@ -91,8 +91,15 @@ static RGY_FORCEINLINE __m256i _mm256_loadu_si256_no_page_overread(const uint8_t
 }
 
 static RGY_FORCEINLINE size_t rgy_memmem_avx2_imp(const void *data_, const size_t data_size, const void *target_, const size_t target_size) {
+    if (target_size == 0) {
+        return 0;
+    }
     if (data_size < target_size) {
         return RGY_MEMMEM_NOT_FOUND;
+    }
+    if (target_size == 1) {
+        const auto *p = (const uint8_t *)memchr(data_, *(const uint8_t *)target_, data_size);
+        return p ? (size_t)(p - (const uint8_t *)data_) : RGY_MEMMEM_NOT_FOUND;
     }
     uint8_t *data = (uint8_t *)data_;
     const uint8_t *target = (const uint8_t *)target_;
@@ -119,7 +126,8 @@ static RGY_FORCEINLINE size_t rgy_memmem_avx2_imp(const void *data_, const size_
     }
     //確保されているメモリ領域のページ境界を考慮しながらロード
     uint8_t *data_fin = data + data_size;
-    for (; i < data_size; i += 32) {
+    const size_t search_end = data_size - target_size + 1;
+    for (; i < search_end; i += 32) {
         const __m256i r0 = _mm256_loadu_si256_no_page_overread(data + i, data_fin);
         const __m256i r1 = _mm256_loadu_si256_no_page_overread(data + i + target_size - 1, data_fin);
         uint32_t mask = _mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(r0, target_first), _mm256_cmpeq_epi8(r1, target_last)));
@@ -164,15 +172,26 @@ static RGY_FORCEINLINE __m512i _mm512_loadu_si512_exact(const uint8_t *const dat
         32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
         48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
     };
+    const ptrdiff_t remain = data_fin - data;
+    if (remain <= 0) {
+        return _mm512_setzero_si512();
+    }
     const __m512i inc = _mm512_load_si512((const __m512i*)inctable);
-    const uint8_t remain_size = (uint8_t)std::min<decltype(data_fin - data)>(data_fin - data, 64);
+    const uint8_t remain_size = (uint8_t)std::min<ptrdiff_t>(remain, 64);
     const auto mask = _mm512_cmplt_epi8_mask(inc, _mm512_set1_epi8(remain_size));
     return _mm512_maskz_loadu_epi8(mask, (const __m512i*)data);
 }
 
 static RGY_FORCEINLINE size_t rgy_memmem_avx512_imp(const void *data_, const size_t data_size, const void *target_, const size_t target_size) {
+    if (target_size == 0) {
+        return 0;
+    }
     if (data_size < target_size) {
         return RGY_MEMMEM_NOT_FOUND;
+    }
+    if (target_size == 1) {
+        const auto *p = (const uint8_t *)memchr(data_, *(const uint8_t *)target_, data_size);
+        return p ? (size_t)(p - (const uint8_t *)data_) : RGY_MEMMEM_NOT_FOUND;
     }
     uint8_t *data = (uint8_t *)data_;
     const uint8_t *target = (const uint8_t *)target_;
@@ -199,7 +218,8 @@ static RGY_FORCEINLINE size_t rgy_memmem_avx512_imp(const void *data_, const siz
     }
     //ロード範囲をmaskで考慮しながらロード
     uint8_t *data_fin = data + data_size;
-    for (; i < data_size; i += 64) {
+    const size_t search_end = data_size - target_size + 1;
+    for (; i < search_end; i += 64) {
         const __m512i r0 = _mm512_loadu_si512_exact(data + i, data_fin);
         const __m512i r1 = _mm512_loadu_si512_exact(data + i + target_size - 1, data_fin);
         uint64_t mask = _mm512_mask_cmpeq_epi8_mask(_mm512_cmpeq_epi8_mask(r0, target_first), r1, target_last);
