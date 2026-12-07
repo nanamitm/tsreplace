@@ -157,6 +157,15 @@ public:
             CloseEvent(m_heEventPushed);
             m_heEventPushed = nullptr;
         }
+        if constexpr (!std::is_trivially_destructible<Type>::value) {
+            queueData *pOut = m_pBufOut.load();
+            queueData *pIn = m_pBufIn.load();
+            if (pOut && pIn) {
+                for (; pOut < pIn; ++pOut) {
+                    pOut->data.~Type();
+                }
+            }
+        }
         m_pBufStart.reset();
         m_pBufFin = nullptr;
         m_pBufIn = nullptr;
@@ -194,14 +203,15 @@ public:
             if (!newBuf) {
                 return false;
             }
-            if (std::is_trivially_copyable<Type>::value) {
+            if constexpr (std::is_trivially_copyable<Type>::value) {
                 memcpy(newBuf.get(), pBufOutOld, sizeof(queueData) * dataSize);
             } else {
                 queueData *pBufOutNew = newBuf.get();
                 for (size_t i = 0; i < dataSize; i++) {
-                    pBufOutNew[i].data = pBufOutOld[i].data;
+                    new (&pBufOutNew[i].data) Type(pBufOutOld[i].data);
                 }
             }
+            queueData *pBufOutInit = pBufOutOld;
             queueData *pBufOutNew = newBuf.get();
             queueData *pBufOutExpected = pBufOutOld;
             //更新前にnullptrをセット
@@ -220,10 +230,21 @@ public:
             //その次の取り出しは新しいバッファから行われていることになるので、
             //古いバッファは破棄してよい
             RGYQueueLock lockUsing(m_bUsingData);
+            if constexpr (!std::is_trivially_destructible<Type>::value) {
+                // 古いバッファの未破棄要素および移行中にpop済みだった要素を破棄
+                for (size_t i = 0; i < dataSize; i++) {
+                    if (pBufOutInit + i >= pBufOutOld) {
+                        pBufOutInit[i].data.~Type();
+                    }
+                }
+                for (queueData *p = newBuf.get(); p < pBufOutNew; ++p) {
+                    p->data.~Type();
+                }
+            }
             //古いバッファを破棄
             m_pBufStart = std::move(newBuf);
         }
-        m_pBufIn.load()->data = in;
+        new (&m_pBufIn.load()->data) Type(in);
         m_pBufIn++;
         //要素数を先に増やすとconsumerが未初期化データを読みうるため、
         //必ずデータ格納とm_pBufInの更新を完了してから公開する。
@@ -297,7 +318,11 @@ public:
             nSize = size();
             bCopy = nSize > m_nKeepLength;
             if (bCopy) {
-                *out = m_pBufOut.load()->data;
+                queueData *pOut = m_pBufOut.load();
+                *out = pOut->data;
+                if constexpr (!std::is_trivially_destructible<Type>::value) {
+                    pOut->data.~Type();
+                }
                 m_pBufOut++;
                 //要素数を先に減らすとproducerが読み出し中の領域を空きと判断しうるため、
                 //必ずデータ読み出しとm_pBufOutの更新を完了してから空きを公開する。
@@ -324,6 +349,10 @@ public:
             nSize = size();
             bCopy = nSize > m_nKeepLength;
             if (bCopy) {
+                queueData *pOut = m_pBufOut.load();
+                if constexpr (!std::is_trivially_destructible<Type>::value) {
+                    pOut->data.~Type();
+                }
                 m_pBufOut++;
                 //要素数を先に減らすとproducerが読み出し中の領域を空きと判断しうるため、
                 //必ずm_pBufOutの更新を完了してから空きを公開する。
