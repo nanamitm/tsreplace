@@ -53,11 +53,16 @@ RGYTSBuffer::~RGYTSBuffer() {
 }
 
 void RGYTSBuffer::addData(void *ptr, const size_t addSize) {
+    if (addSize == 0 || ptr == nullptr) {
+        return;
+    }
     if (buffer.size() < bufLength + addSize) {
         buffer.resize(std::max(bufLength + addSize, buffer.size() * 3 / 2));
     }
     if (buffer.size() < bufLength + bufOffset + addSize) {
-        memmove(buffer.data(), buffer.data() + bufOffset, bufLength);
+        if (bufLength > 0) {
+            memmove(buffer.data(), buffer.data() + bufOffset, bufLength);
+        }
         bufOffset = 0;
     }
     // 未消費データの開始位置を含めて追記し、短い末尾ブロックでも残りを上書きしない。
@@ -66,15 +71,12 @@ void RGYTSBuffer::addData(void *ptr, const size_t addSize) {
 }
 
 void RGYTSBuffer::removeData(const size_t removeSize) {
-    if (removeSize > bufLength) {
-        bufLength = 0;
-    } else {
-        bufLength -= removeSize;
-    }
+    const size_t actualRemove = std::min(removeSize, bufLength);
+    bufLength -= actualRemove;
     if (bufLength == 0) {
         bufOffset = 0;
     } else {
-        bufOffset += removeSize;
+        bufOffset += actualRemove;
     }
-    currentPos += removeSize;
+    currentPos += actualRemove;
 }
