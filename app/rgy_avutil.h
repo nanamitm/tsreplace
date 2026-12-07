@@ -95,7 +95,15 @@ extern "C" {
 #if AV_CHANNEL_LAYOUT_STRUCT_AVAIL
 using RGYChannel = AVChannel;
 using RGYChannelLayout = AVChannelLayout;
-using uniuqeRGYChannelLayout = std::unique_ptr<RGYChannelLayout, decltype(&av_channel_layout_uninit)>;
+struct RGYChannelLayoutDeleter {
+    void operator()(RGYChannelLayout *p) const {
+        if (p) {
+            av_channel_layout_uninit(p);
+            delete p;
+        }
+    }
+};
+using uniuqeRGYChannelLayout = std::unique_ptr<RGYChannelLayout, RGYChannelLayoutDeleter>;
 #else
 using RGYChannel = uint64_t;
 using RGYChannelLayout = uint64_t;
@@ -264,7 +272,7 @@ static const AVPixelFormat HW_DECODE_PIXFMT_LIST[] = {
 static const int AVQSV_DEFAULT_AUDIO_BITRATE = 192;
 
 static inline bool av_isvalid_q(AVRational q) {
-    return q.den * q.num != 0;
+    return q.den != 0 && q.num != 0;
 }
 template<typename T>
 static inline AVRational av_make_q(rgy_rational<T> r) {
@@ -478,7 +486,9 @@ std::unique_ptr<T, RGYAVDeleter<T>> AVStreamGetSideData(const AVStream *stream, 
     if (side_data && side_data->type == type) {
         side_data_size = side_data->size;
         side_data_copy = unique_ptr<T, RGYAVDeleter<T>>((T *)av_malloc(side_data->size + AV_INPUT_BUFFER_PADDING_SIZE), RGYAVDeleter<T>(av_freep));
-        memcpy(side_data_copy.get(), side_data->data, side_data->size);
+        if (side_data_copy) {
+            memcpy(side_data_copy.get(), side_data->data, side_data->size);
+        }
     }
 #else
     std::remove_pointer<RGYArgN<2U, decltype(av_stream_get_side_data)>::type>::type size = 0;
@@ -486,7 +496,9 @@ std::unique_ptr<T, RGYAVDeleter<T>> AVStreamGetSideData(const AVStream *stream, 
     side_data_size = size;
     if (side_data) {
         side_data_copy = unique_ptr<T, RGYAVDeleter<T>>((T *)av_malloc(side_data_size + AV_INPUT_BUFFER_PADDING_SIZE), RGYAVDeleter<T>(av_freep));
-        memcpy(side_data_copy.get(), side_data, side_data_size);
+        if (side_data_copy) {
+            memcpy(side_data_copy.get(), side_data, side_data_size);
+        }
     }
 #endif
     return side_data_copy;
@@ -515,13 +527,17 @@ static void AVStreamCopySideData(AVStream *streamDst, const AVStream *streamSrc)
             continue;
         }
         memcpy(side_data_copy, side_data.data, side_data.size);
-        av_packet_side_data_add(&streamDst->codecpar->coded_side_data, &streamDst->codecpar->nb_coded_side_data, side_data.type, side_data_copy, side_data.size, 0);
+        if (!av_packet_side_data_add(&streamDst->codecpar->coded_side_data, &streamDst->codecpar->nb_coded_side_data, side_data.type, side_data_copy, side_data.size, 0)) {
+            av_free(side_data_copy);
+        }
     }
 #else
     for (int i = 0; i < streamSrc->nb_side_data; i++) {
         const AVPacketSideData *const sidedataSrc = &streamSrc->side_data[i];
         uint8_t *const dst_data = av_stream_new_side_data(streamDst, sidedataSrc->type, sidedataSrc->size);
-        memcpy(dst_data, sidedataSrc->data, sidedataSrc->size);
+        if (dst_data) {
+            memcpy(dst_data, sidedataSrc->data, sidedataSrc->size);
+        }
     }
 #endif
 }

@@ -61,17 +61,21 @@ unsigned int wstring_to_string(const wchar_t *wstr, std::string& str, uint32_t c
     auto codepage_str_to = codepage_str(codepage);
     if (codepage_str_to == nullptr) codepage_str_to = "UTF-8";
     auto ic = iconv_open(codepage_str_to, "wchar_t"); //to, from
-    auto input_len = (wcslen(wstr)+1) * 4;
+    if (ic == (iconv_t)-1) {
+        str = "";
+        return 0;
+    }
+    size_t input_len = (wcslen(wstr) + 1) * sizeof(wchar_t);
     std::vector<char> buf(input_len, 0);
     memcpy(buf.data(), wstr, input_len);
-    auto output_len = input_len * 8;
+    size_t output_len = input_len * 8;
     std::vector<char> bufout(output_len, 0);
     char *outbuf = bufout.data();
     char *input = buf.data();
     iconv(ic, &input, &input_len, &outbuf, &output_len);
     iconv_close(ic);
     str = bufout.data();
-    return output_len;
+    return (unsigned int)str.length();
 }
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
@@ -195,8 +199,10 @@ unsigned int char_to_wstring(std::wstring& wstr, const char *str, uint32_t codep
     auto codepage_str_from = codepage_str(codepage);
     if (codepage_str_from == nullptr) codepage_str_from = "UTF-8";
     auto ic = iconv_open("wchar_t", codepage_str_from); //to, from
-    if ((int64_t)ic == -1) {
+    if (ic == (iconv_t)-1) {
         fprintf(stderr, "iconv_error\n");
+        wstr = L"";
+        return 0;
     }
     auto input_len = strlen(str)+1;
     std::vector<char> buf(input_len);
@@ -226,8 +232,10 @@ unsigned int char_to_string(std::string& dst, uint32_t codepage_to, const char *
         return dst.length();
     }
     auto ic = iconv_open(codepage_str_to, codepage_str_from); //to, from
-    if ((int64_t)ic == -1) {
+    if (ic == (iconv_t)-1) {
         fprintf(stderr, "iconv_error\n");
+        dst = "";
+        return 0;
     }
     auto input_len = strlen(src)+1;
     std::vector<char> buf(input_len);
@@ -315,6 +323,7 @@ std::wstring strsprintf(const WCHAR* format, ...) {
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
 std::string str_replace(std::string str, const std::string& from, const std::string& to) {
+    if (from.empty()) return str;
     std::string::size_type pos = 0;
     while(pos = str.find(from, pos), pos != std::string::npos) {
         str.replace(pos, from.length(), to);
@@ -325,6 +334,7 @@ std::string str_replace(std::string str, const std::string& from, const std::str
 
 #if defined(_WIN32) || defined(_WIN64)
 std::wstring str_replace(std::wstring str, const std::wstring& from, const std::wstring& to) {
+    if (from.empty()) return str;
     std::wstring::size_type pos = 0;
     while (pos = str.find(from, pos), pos != std::wstring::npos) {
         str.replace(pos, from.length(), to);
@@ -345,6 +355,11 @@ bool canbe_converted_to(const wchar_t *str, uint32_t codepage) {
 std::vector<std::wstring> split(const std::wstring &str, const std::wstring &delim, bool bTrim) {
     std::vector<std::wstring> res;
     size_t current = 0, found, delimlen = delim.size();
+    if (delimlen == 0) {
+        auto segment = bTrim ? trim(str) : str;
+        if (!bTrim || segment.length()) res.push_back(segment);
+        return res;
+    }
     while (std::wstring::npos != (found = str.find(delim, current))) {
         auto segment = std::wstring(str, current, found - current);
         if (bTrim) {
@@ -369,6 +384,11 @@ std::vector<std::wstring> split(const std::wstring &str, const std::wstring &del
 std::vector<std::string> split(const std::string &str, const std::string &delim, bool bTrim) {
     std::vector<std::string> res;
     size_t current = 0, found, delimlen = delim.size();
+    if (delimlen == 0) {
+        auto segment = bTrim ? trim(str) : str;
+        if (!bTrim || segment.length()) res.push_back(segment);
+        return res;
+    }
     while (std::string::npos != (found = str.find(delim, current))) {
         auto segment = std::string(str, current, found - current);
         if (bTrim) {
@@ -413,59 +433,53 @@ std::vector<std::string> sep_cmd(const std::string& cmd) {
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
 std::string lstrip(const std::string& string, const char* trim) {
-    auto result = string;
     auto left = string.find_first_not_of(trim);
-    if (left != std::string::npos) {
-        result = string.substr(left);
+    if (left == std::string::npos) {
+        return "";
     }
-    return result;
+    return string.substr(left);
 }
 
 std::string rstrip(const std::string& string, const char* trim) {
-    auto result = string;
     auto right = string.find_last_not_of(trim);
-    if (right != std::string::npos) {
-        result = string.substr(0, right + 1);
+    if (right == std::string::npos) {
+        return "";
     }
-    return result;
+    return string.substr(0, right + 1);
 }
 
 std::string trim(const std::string& string, const char* trim) {
-    auto result = string;
     auto left = string.find_first_not_of(trim);
-    if (left != std::string::npos) {
-        auto right = string.find_last_not_of(trim);
-        result = string.substr(left, right - left + 1);
+    if (left == std::string::npos) {
+        return "";
     }
-    return result;
+    auto right = string.find_last_not_of(trim);
+    return string.substr(left, right - left + 1);
 }
 
 std::wstring lstrip(const std::wstring& string, const WCHAR* trim) {
-    auto result = string;
     auto left = string.find_first_not_of(trim);
-    if (left != std::string::npos) {
-        result = string.substr(left);
+    if (left == std::wstring::npos) {
+        return L"";
     }
-    return result;
+    return string.substr(left);
 }
 
 std::wstring rstrip(const std::wstring& string, const WCHAR* trim) {
-    auto result = string;
     auto right = string.find_last_not_of(trim);
-    if (right != std::string::npos) {
-        result = string.substr(0, right+1);
+    if (right == std::wstring::npos) {
+        return L"";
     }
-    return result;
+    return string.substr(0, right + 1);
 }
 
 std::wstring trim(const std::wstring& string, const WCHAR* trim) {
-    auto result = string;
     auto left = string.find_first_not_of(trim);
-    if (left != std::string::npos) {
-        auto right = string.find_last_not_of(trim);
-        result = string.substr(left, right - left + 1);
+    if (left == std::wstring::npos) {
+        return L"";
     }
-    return result;
+    auto right = string.find_last_not_of(trim);
+    return string.substr(left, right - left + 1);
 }
 
 std::string add_indent(const std::string& str, const int indentLength) {
@@ -545,10 +559,10 @@ const auto RGY_SI_PREFIX_LIST = make_array<RGYSIPrefix>(
 template<typename T>
 static void rgy_apply_si_prefix(T& val, const TCHAR *endptr) {
     const auto prefix = tchar_to_string(endptr, CODE_PAGE_UTF8);
-    if (prefix[0] != '\0') {
+    if (!prefix.empty()) {
         auto siprefix = std::find_if(RGY_SI_PREFIX_LIST.begin(), RGY_SI_PREFIX_LIST.end(), [p = prefix[0]](const RGYSIPrefix& si) { return si.prefix == p; });
         if (siprefix != RGY_SI_PREFIX_LIST.end()) {
-            const bool usepow2 = prefix[1] != 'i';
+            const bool usepow2 = (prefix.size() >= 2 && prefix[1] == 'i');
             if (siprefix->inverse) {
                 val /= (usepow2) ? siprefix->pow2 : siprefix->pow10;
             } else {

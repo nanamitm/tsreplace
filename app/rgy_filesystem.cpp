@@ -275,6 +275,9 @@ bool rgy_get_filesize(const char *filepath, uint64_t *filesize) {
     struct stat stat;
     FILE *fp = fopen(filepath, "rb");
     if (fp == NULL || fstat(fileno(fp), &stat)) {
+        if (fp) {
+            fclose(fp);
+        }
         *filesize = 0;
         return false;
     }
@@ -402,11 +405,12 @@ std::wstring getExeDirW() {
 
 std::string getExePathA() {
     char prg_path[16384];
-    auto ret = readlink("/proc/self/exe", prg_path, sizeof(prg_path));
+    const ssize_t ret = readlink("/proc/self/exe", prg_path, sizeof(prg_path) - 1);
     if (ret <= 0) {
-        prg_path[0] = '\0';
+        return "";
     }
-    return prg_path;
+    prg_path[ret] = '\0';
+    return std::string(prg_path, (size_t)ret);
 }
 
 std::wstring getExePathW() {
@@ -636,12 +640,16 @@ const wchar_t *PathFindExtensionW(const wchar_t *path) {
 void apply_appendix(char *new_filename, size_t new_filename_size, const char *orig_filename, const char *appendix) {
     if (new_filename != orig_filename)
         strcpy_s(new_filename, new_filename_size, orig_filename);
-    strcpy_s(PathFindExtensionA(new_filename), new_filename_size - (PathFindExtensionA(new_filename) - new_filename), appendix);
+    char *ext = PathFindExtensionA(new_filename);
+    if (ext == nullptr) ext = new_filename + strlen(new_filename);
+    strcpy_s(ext, new_filename_size - (ext - new_filename), appendix);
 }
 void apply_appendix(wchar_t *new_filename, size_t new_filename_size, const wchar_t *orig_filename, const wchar_t *appendix) {
     if (new_filename != orig_filename)
         wcscpy_s(new_filename, new_filename_size, orig_filename);
-    wcscpy_s(PathFindExtensionW(new_filename), new_filename_size - (PathFindExtensionW(new_filename) - new_filename), appendix);
+    wchar_t *ext = PathFindExtensionW(new_filename);
+    if (ext == nullptr) ext = new_filename + wcslen(new_filename);
+    wcscpy_s(ext, new_filename_size - (ext - new_filename), appendix);
 }
 
 void insert_before_ext(char *filename, size_t nSize, const char *insert_str) {
@@ -775,8 +783,9 @@ size_t append_str(wchar_t **dst, size_t *nSize, const wchar_t *append) {
 //多くのPath～関数はMAX_LEN(260)以上でもOKだが、一部は不可
 //これもそのひとつ
 bool PathAddBackSlashLong(char *dir) {
+    if (dir == nullptr) return FALSE;
     size_t len = strlen(dir);
-    if (dir[len-1] != '\\') {
+    if (len > 0 && dir[len-1] != '\\') {
         dir[len] = '\\';
         dir[len+1] = '\0';
         return TRUE;
@@ -784,8 +793,9 @@ bool PathAddBackSlashLong(char *dir) {
     return FALSE;
 }
 bool PathAddBackSlashLong(wchar_t *dir) {
+    if (dir == nullptr) return FALSE;
     size_t len = wcslen(dir);
-    if (dir[len-1] != L'\\') {
+    if (len > 0 && dir[len-1] != L'\\') {
         dir[len] = L'\\';
         dir[len+1] = L'\0';
         return TRUE;
@@ -804,7 +814,11 @@ bool PathCombineLong(char *path, size_t nSize, const char *dir, const char *file
 
         memcpy(path, dir, (dir_len+1) * sizeof(path[0]));
     }
-    dir_len += PathAddBackSlashLong(path);
+    if (dir_len > 0 && path[dir_len - 1] != '\\') {
+        if (nSize <= dir_len + 1)
+            return FALSE;
+        dir_len += PathAddBackSlashLong(path);
+    }
 
     size_t filename_len = strlen(filename);
     if (nSize - dir_len <= filename_len)
@@ -823,7 +837,11 @@ bool PathCombineLong(wchar_t *path, size_t nSize, const wchar_t *dir, const wcha
 
         memcpy(path, dir, (dir_len+1) * sizeof(path[0]));
     }
-    dir_len += PathAddBackSlashLong(path);
+    if (dir_len > 0 && path[dir_len - 1] != L'\\') {
+        if (nSize <= dir_len + 1)
+            return FALSE;
+        dir_len += PathAddBackSlashLong(path);
+    }
 
     size_t filename_len = wcslen(filename);
     if (nSize - dir_len <= filename_len)
@@ -833,9 +851,10 @@ bool PathCombineLong(wchar_t *path, size_t nSize, const wchar_t *dir, const wcha
 }
 
 bool PathForceRemoveBackSlash(char *path) {
+    if (path == NULL) return FALSE;
     size_t len = strlen(path);
     int ret = FALSE;
-    if (path != NULL && len) {
+    if (len) {
         char *ptr = path + len - 1;
         if (*ptr == '\\') {
             *ptr = '\0';
@@ -845,9 +864,10 @@ bool PathForceRemoveBackSlash(char *path) {
     return ret;
 }
 bool PathForceRemoveBackSlash(wchar_t *path) {
+    if (path == NULL) return FALSE;
     size_t len = wcslen(path);
     int ret = FALSE;
-    if (path != NULL && len) {
+    if (len) {
         wchar_t *ptr = path + len - 1;
         if (*ptr == L'\\') {
             *ptr = L'\0';
