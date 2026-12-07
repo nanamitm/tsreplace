@@ -50,6 +50,9 @@ std::vector<uint8_t> unnal(const uint8_t *ptr, size_t len) {
 }
 
 void to_nal(std::vector<uint8_t>& data) {
+    if (data.size() < 3) {
+        return;
+    }
     for (auto it = data.begin(); it < data.end() - 2; it++) {
         if (*it == 0
             && *(it + 1) == 0
@@ -79,6 +82,7 @@ int get_hevc_sei_size(size_t& size, const uint8_t *ptr) {
         ptr++;
     }
     size += ptr[0];
+    ptr++;
     return (int)(ptr - orig_ptr);
 }
 
@@ -475,7 +479,7 @@ std::pair<int, std::string> convert_dovi_rpu(std::vector<uint8_t>& data, const R
     if (prm->convertProfile || prm->activeAreaOffsets.enable || prm->removeMapping) {
         std::unique_ptr<DoviRpuOpaque, decltype(&dovi_rpu_free)> rpu(dovi_parse_rpu(data.data(), data.size()), dovi_rpu_free);
         if (!rpu) {
-            return { 1, dovi_rpu_get_error(rpu.get()) };
+            return { 1, "Failed to parse DoVi RPU." };
         }
         std::unique_ptr<const DoviRpuDataHeader, decltype(&dovi_rpu_free_header)> header(dovi_rpu_get_header(rpu.get()), dovi_rpu_free_header);
         if (!header) {
@@ -567,7 +571,7 @@ int DOVIRpu::fillBuffer() {
 }
 
 int DOVIRpu::get_next_rpu(std::vector<uint8_t>& bytes, const RGYDOVIProfile doviProfileDst, const RGYDOVIRpuConvertParam *prm) {
-    if (m_datasize <= 4) {
+    while (m_datasize < (int64_t)sizeof(DOVIRpu::rpu_header)) {
         if (fillBuffer() == 0) {
             return 1; //EOF
         }
@@ -647,6 +651,9 @@ std::vector<uint8_t> DOVIRpu::wrap_rpu_av1_obu(const std::vector<uint8_t>& rpu) 
     int data_fin_size = (int)rpu.size();
     while (data_fin_size > 0 && rpu[data_fin_size - 1] == 0) {
         data_fin_size--;
+    }
+    if (data_fin_size <= 0) {
+        return {};
     }
 
     RGYBitWriter writer;
@@ -880,8 +887,7 @@ static std::unique_ptr<unit_info> get_unit(const uint8_t *data, const size_t siz
         unit->spatial_id = (byte2 & (0x18)) >> 3;
     }
     if (!has_size_flag) {
-        size_t ret = size - 1 - extension_flag;
-        unit->unit_data.resize(ret);
+        unit->unit_data.resize(size);
     } else {
         size_t obu_size = 0;
         for (int i = 0; i < 8 && data < start_pos + size; i++) {
@@ -907,10 +913,10 @@ std::deque<std::unique_ptr<unit_info>> parse_unit_av1(const uint8_t *data, const
     int64_t size_remain = (int64_t)size;
     while (size_remain > 0) {
         auto unit = get_unit(data, size_remain);
-        const auto unit_size = unit->unit_data.size();
-        if (unit_size == 0) {
+        if (!unit || unit->unit_data.empty()) {
             break;
         }
+        const auto unit_size = unit->unit_data.size();
         list.push_back(std::move(unit));
         data += unit_size;
         size_remain -= unit_size;
