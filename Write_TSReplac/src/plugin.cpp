@@ -20,6 +20,7 @@ public:
     bool start(const wchar_t* name, bool overwrite) {
         if (!name || !*name) return false;
         stop();
+        savePath.clear();
         const auto configured = readSetting(TSR_T("HostPath"), defaultHost);
         const auto host = resolve(configured.empty() ? NativeString(defaultHost) : configured);
         if (!fs::is_regular_file(host)) throw std::runtime_error("HostPath does not name a file");

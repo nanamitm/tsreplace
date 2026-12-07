@@ -9,15 +9,20 @@ using namespace tsr;
 namespace {
 // Fixed for this recording before worker/watchdog use; never reloaded during finalization.
 bool writeStateFile = false;
+std::mutex stateFileMutex;
 bool state(const NativeString& path, const char* status, DWORD timeout) {
     if (!writeStateFile) return true;
+    std::lock_guard<std::mutex> lock(stateFileMutex);
     return replaceFile(sidecar(path, TSR_T(".state.txt")), std::string(status) + "\n" + std::to_string(processId()) + "\n", timeout);
 }
 void failure(const NativeString& path) noexcept {
     try {
-        std::ofstream file(sidecar(path, TSR_T(".failed.txt")), std::ios::binary | std::ios::trunc);
-        file << logText("Recording did not finish successfully. See .tsreplace.log and .core.log.\r\n");
-        file.close();
+        {
+            std::lock_guard<std::mutex> lock(stateFileMutex);
+            std::ofstream file(sidecar(path, TSR_T(".failed.txt")), std::ios::binary | std::ios::trunc);
+            file << logText("Recording did not finish successfully. See .tsreplace.log and .core.log.\r\n");
+            file.close();
+        }
         state(path, "FAILED", 2000);
     } catch (...) {}
 }

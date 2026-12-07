@@ -119,7 +119,8 @@ inline std::string logText(const std::string& text) { return text; }
 // Another process reading the file makes the atomic replacement fail, even when it
 // shares delete access. Retry, then fall back to rewriting the file in place.
 inline bool replaceFile(const fs::path& target, const std::string& contents, DWORD timeout) {
-    const auto temporary = target.native() + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    static std::atomic<unsigned long> serial{0};
+    const auto temporary = target.native() + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++serial) + L".tmp";
     const auto bytes = reinterpret_cast<const BYTE*>(contents.data());
     const auto started = GetTickCount64();
     for (;;) {
@@ -163,8 +164,9 @@ inline bool createPipe(Handle& read, Handle& write) {
 }
 // The stream takes the handle over. Returns null on failure.
 inline FILE* openStream(Handle& pipe, bool write) {
-    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(pipe.release()), (write ? _O_WRONLY : _O_RDONLY) | _O_BINARY);
+    int fd = _open_osfhandle(reinterpret_cast<intptr_t>(pipe.value), (write ? _O_WRONLY : _O_RDONLY) | _O_BINARY);
     if (fd < 0) return nullptr;
+    pipe.release();
     FILE* stream = _fdopen(fd, write ? "wb" : "rb");
     if (!stream) _close(fd);
     return stream;
@@ -211,7 +213,9 @@ public:
         }
         return written == size;
     }
-    bool flush() { return FlushFileBuffers(pipe.value) != FALSE; }
+    // Closing the server end (endOfFile) delivers all buffered bytes to the client before EOF
+    // without risking an indefinite synchronous block in FlushFileBuffers if the reader stalls.
+    bool flush() { return static_cast<bool>(pipe); }
     void endOfFile() { pipe.reset(); }
     void close() { pipe.reset(); }
 private:

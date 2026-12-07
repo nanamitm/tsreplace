@@ -288,7 +288,8 @@ inline std::string logText(std::string text) {
     return text;
 }
 inline bool replaceFile(const fs::path& target, const std::string& contents, DWORD) {
-    const auto temporary = target.parent_path() / (".Write_TSReplac." + std::to_string(getpid()) + ".tmp");
+    static std::atomic<unsigned long> serial{0};
+    const auto temporary = target.parent_path() / (".Write_TSReplac." + std::to_string(getpid()) + "." + std::to_string(++serial) + ".tmp");
     bool written;
     {
         Handle file = createFile(temporary);

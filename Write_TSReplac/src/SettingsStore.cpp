@@ -95,7 +95,10 @@ static void takeDataBroadcastOptions(std::wstring& options, bool& dataBroadcast)
         dataBroadcast = option == L"--no-remove-typed";
         const auto next = options.find_first_not_of(L" \t", end);
         options.erase(begin, next == std::wstring::npos ? next : next - begin);
-        if (next == std::wstring::npos) options.erase(options.find_last_not_of(L" \t") + 1);
+        if (next == std::wstring::npos) {
+            const auto last = options.find_last_not_of(L" \t");
+            options.erase(last == std::wstring::npos ? 0 : last + 1);
+        }
     }
 }
 SettingsValues SettingsValues::load() {
@@ -140,8 +143,10 @@ void SettingsValues::validate() const {
     }
     checkedNumber(queue, minQueueMiB, maxQueueMiB, IDC_QUEUE, L"入力キュー容量");
     checkedNumber(timeout, 1, 600, IDC_TIMEOUT, L"終了待ち時間");
-    if (tsOptions.find_first_of(L"\r\n") != std::wstring::npos || encoderOptions.find_first_of(L"\r\n") != std::wstring::npos)
+    if (tsOptions.find_first_of(L"\r\n") != std::wstring::npos)
         throw InvalidSetting{IDC_TS_OPTIONS, L"引数に改行を含めることはできません。"};
+    if (encoderOptions.find_first_of(L"\r\n") != std::wstring::npos)
+        throw InvalidSetting{IDC_ENCODER_OPTIONS, L"引数に改行を含めることはできません。"};
     BuiltinEncoderSettings settings;
     try { parseTsOptions(tsOptions, builtin, settings); }
     catch (const std::runtime_error&) {
