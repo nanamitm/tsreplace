@@ -266,10 +266,21 @@ RGY_ERR TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
                 m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), ptr, ptr + size); ptr += size;
             }
         }
+        if (!valid) {
+            AddMessage(RGY_LOG_ERROR, _T("hevcMp42Annexb: invalid extradata structure.\n"));
+            m_hevcMp42AnnexbBuffer.clear();
+            return RGY_ERR_INVALID_BINARY;
+        }
         if (m_Demux.video.extradata) {
             av_free(m_Demux.video.extradata);
+            m_Demux.video.extradata = nullptr;
+            m_Demux.video.extradataSize = 0;
         }
         m_Demux.video.extradata = (uint8_t *)av_malloc(m_hevcMp42AnnexbBuffer.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!m_Demux.video.extradata) {
+            m_hevcMp42AnnexbBuffer.clear();
+            return RGY_ERR_MEMORY_ALLOC;
+        }
         m_Demux.video.extradataSize = (int)m_hevcMp42AnnexbBuffer.size();
         memcpy(m_Demux.video.extradata, m_hevcMp42AnnexbBuffer.data(), m_hevcMp42AnnexbBuffer.size());
         memset(m_Demux.video.extradata + m_Demux.video.extradataSize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
@@ -314,12 +325,22 @@ RGY_ERR TSReplaceVideo::hevcMp42Annexb(AVPacket *pkt) {
             m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), SC, SC + 4);
             m_hevcMp42AnnexbBuffer.insert(m_hevcMp42AnnexbBuffer.end(), ptr, ptr + size); ptr += size;
         }
-        if (pkt->buf->size < (int)m_hevcMp42AnnexbBuffer.size() + AV_INPUT_BUFFER_PADDING_SIZE) {
-            av_grow_packet(pkt, (int)m_hevcMp42AnnexbBuffer.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+        const int newSize = (int)m_hevcMp42AnnexbBuffer.size();
+        if (av_packet_make_writable(pkt) < 0) {
+            m_hevcMp42AnnexbBuffer.clear();
+            return RGY_ERR_MEMORY_ALLOC;
         }
-        memcpy(pkt->data, m_hevcMp42AnnexbBuffer.data(), m_hevcMp42AnnexbBuffer.size());
-        memset(pkt->data + m_hevcMp42AnnexbBuffer.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
-        pkt->size = (int)m_hevcMp42AnnexbBuffer.size();
+        if (newSize > pkt->size) {
+            if (av_grow_packet(pkt, newSize - pkt->size) < 0) {
+                m_hevcMp42AnnexbBuffer.clear();
+                return RGY_ERR_MEMORY_ALLOC;
+            }
+        }
+        if (newSize > 0) {
+            memcpy(pkt->data, m_hevcMp42AnnexbBuffer.data(), newSize);
+        }
+        memset(pkt->data + newSize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        pkt->size = newSize;
         if (ptr != ptr_fin) {
             AddMessage(RGY_LOG_WARN, _T("hevcMp42Annexb: data left behind %d bytes"), (int)(ptr_fin - ptr));
         }
@@ -907,7 +928,10 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> TSReplaceVide
                 ret = av_bsf_receive_packet(m_Demux.video.bsfcCtx.get(), pkt.get());
                 if (ret == AVERROR(EAGAIN)) {
                     continue; //もっとpacketを送らないとダメ
-                } else if (ret < 0 && ret != AVERROR_EOF) {
+                } else if (ret == AVERROR_EOF) {
+                    pkt.reset();
+                    return { AVERROR_EOF, nullptr };
+                } else if (ret < 0) {
                     AddMessage(RGY_LOG_ERROR, _T("failed to run %s bitstream filter: %s.\n"), char_to_tstring(m_Demux.video.bsfcCtx->filter->name).c_str(), qsv_av_err2str(ret).c_str());
                     pkt.reset();
                     return { 1, nullptr };
@@ -1024,11 +1048,15 @@ RGY_ERR TSReplaceVideo::readPackets() {
                 && (pkt2->flags & (RGY_FLAG_PICSTRUCT_TFF | RGY_FLAG_PICSTRUCT_BFF)) != 0 // インタレ保持
                 && (pkt2->pts == AV_NOPTS_VALUE || pkt2->dts == AV_NOPTS_VALUE)) {
                 const auto orig_pkt_size = prev_packet->size;
-                av_grow_packet(prev_packet, pkt2->size);
+                if (av_grow_packet(prev_packet, pkt2->size) < 0) {
+                    return RGY_ERR_MEMORY_ALLOC;
+                }
                 memcpy(prev_packet->data + orig_pkt_size, pkt2->data, pkt2->size);
             } else {
                 m_packets.push_back(std::move(pkt2));
             }
+        } else if (err2 != AVERROR_EOF) {
+            return RGY_ERR_UNKNOWN;
         }
     }
     return RGY_ERR_NONE;
