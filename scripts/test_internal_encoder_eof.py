@@ -39,9 +39,10 @@ def main():
     parser.add_argument("--work-dir", type=Path, default=Path("work/encoder-eof-test"))
     parser.add_argument("--plugin-tests", type=Path)
     parser.add_argument("--plugin", type=Path)
+    parser.add_argument("--host", type=Path)
     args = parser.parse_args()
-    if bool(args.plugin_tests) != bool(args.plugin):
-        parser.error("--plugin-tests and --plugin must be provided together")
+    if len({bool(args.plugin_tests), bool(args.plugin), bool(args.host)}) != 1:
+        parser.error("--plugin-tests, --plugin and --host must be provided together")
     ffmpeg, tsreplace = args.ffmpeg.resolve(), args.tsreplace.resolve()
     args.work_dir.mkdir(parents=True, exist_ok=True)
     fixture = args.work_dir / "input.ts"
@@ -69,7 +70,7 @@ def main():
             shutil.copy2(args.plugin, dll)
             # Remove a prior output only at the explicitly named fixture path.
             output.unlink(missing_ok=True)
-            run([args.plugin_tests.resolve(), "--real", dll.resolve(), tsreplace,
+            run([args.plugin_tests.resolve(), "--real", dll.resolve(), args.host.resolve(),
                  ffmpeg, fixture.resolve(), output.resolve()], timeout=45)
         else:
             run(command, input=original if mode == "stdin" else None, timeout=45)

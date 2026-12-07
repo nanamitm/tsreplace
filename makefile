@@ -33,7 +33,7 @@ $(PROGRAM): .depend $(OBJS)
 .depend: config.mak
 	@rm -f .depend
 	@echo 'generate .depend...'
-	@$(foreach SRC, $(SRCS:%=$(SRCDIR)/%), $(CXX) $(SRC) $(CXXFLAGS) -g0 -MT $(SRC:$(SRCDIR)/%.cpp=%.o) -MM >> .depend;)
+	@$(foreach SRC, $(SRCS:%=$(SRCDIR)/%), $(CXX) $(SRC) $(CXXFLAGS) -g0 -MT $(SRC:$(SRCDIR)/%.cpp=%.cpp.o) -MM >> .depend;)
 	
 ifneq ($(wildcard .depend),)
 include .depend

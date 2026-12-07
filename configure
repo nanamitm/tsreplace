@@ -263,6 +263,7 @@ else
     CXXINC="${CXXINC} -DLINUX32 -m32"
     LDFLAGS="${LDFLAGS} -m32"
 fi
+CXXFLAGS="${CXXFLAGS} ${CXXINC}"
 
 if cxx_check "pthread" "${CXXFLAGS} -pthread ${LDFLAGS} -lpthread" ; then
     CXXFLAGS="$CXXFLAGS -pthread"
@@ -337,7 +338,7 @@ cnf_write "OK"
 
 if [ -n "$EXTRACXXFLAGS" ]; then
     printf "checking --extra-cflags..."
-    if ! cxx_check "${CXXFLAGS} ${EXTRACXXFLAGS} ${LDFLAGS}" ; then
+    if ! cxx_check "--extra-cxxflags" "${CXXFLAGS} ${EXTRACXXFLAGS} ${LDFLAGS}" ; then
         cnf_write "--extra-cflags=${EXTRACXXFLAGS} does not work"
         exit 1
     fi
@@ -370,7 +371,7 @@ if [ $ENABLE_AVSW_READER -ne 0 ]; then
     
     if [ -z "$LIBAV_LIBS" ]; then
         LIBAV_LIBS=""
-        for lib in $CHECK_LIB_NAMES; do
+        for lib in $CHECK_LIBAV_NAMES; do
             LIBAV_LIBS="${LIBAV_LIBS} -l${lib#lib}"
         done
         cnf_write "lib settings might be inaqurate."
@@ -444,7 +445,7 @@ rgy_bitstream.cpp   rgy_bitstream_aac.cpp rgy_codepage.cpp    rgy_def.cpp \
 rgy_env.cpp         rgy_err.cpp         rgy_event.cpp \
 rgy_filesystem.cpp  rgy_log.cpp         rgy_memmem.cpp \
 rgy_pipe.cpp        rgy_pipe_linux.cpp \
-rgy_simd.cpp        rgy_tsdemux.cpp \
+rgy_simd.cpp        rgy_tsdemux.cpp     rgy_tscut.cpp \
 rgy_tsstruct.cpp    rgy_tsutil.cpp      rgy_util.cpp \
 rgy_version.cpp     tsreplace.cpp \
 "
@@ -492,7 +493,7 @@ write_enc_config "#define ENABLE_LIBASS_SUBBURN         $ENABLE_LIBASS"
 write_enc_config "#define ENABLE_ADVANCED_DEINTERLACE   0"
 write_enc_config "#define ENABLE_MVC_ENCODING           0"
 write_enc_config "#define ENABLE_FPS_CONVERSION         0"
-write_enc_config "#define ENABLE_OPENCL                 1"
+write_enc_config "#define ENABLE_OPENCL                 0"
 write_enc_config "#define ENABLE_SESSION_THREAD_CONFIG  0"
 write_enc_config "#define ENABLE_AVCODEC_OUT_THREAD     1"
 write_enc_config "#define AV_CHANNEL_LAYOUT_STRUCT_AVAIL $AV_CHANNEL_LAYOUT_STRUCT_AVAIL"
