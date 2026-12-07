@@ -161,31 +161,51 @@ void tsPacketWritePESTimestamp(uint8_t *field, int64_t timestamp) {
 } // namespace
 
 bool tsPacketRewritePESTimestamps(uint8_t *pkt188, size_t size, int64_t pts, int64_t dts) {
-    if (pkt188 == nullptr) {
+    if (pkt188 == nullptr || size < TS_PACKET_HEADER_LEN) {
         return false;
     }
-
-    static const uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
-    uint8_t *pesHeader = nullptr;
-    for (size_t i = 4; i + sizeof(PES_START_CODE) <= size; i++) {
-        if (memcmp(pkt188 + i, PES_START_CODE, sizeof(PES_START_CODE)) == 0) {
-            pesHeader = pkt188 + i;
-            break;
-        }
+    const size_t tsSize = std::min<size_t>(size, 188);
+    if ((pkt188[1] & 0x40) == 0) { // payload_unit_start_indicator == 0
+        return false;
     }
-    return pesHeader && tsrRewritePESHeaderTimestamps(pesHeader, pkt188 + size - pesHeader, pts, dts);
+    const uint8_t afc = (pkt188[3] >> 4) & 0x03;
+    if ((afc & 0x01) == 0) { // no payload
+        return false;
+    }
+    size_t payloadOffset = TS_PACKET_HEADER_LEN;
+    if (afc & 0x02) {
+        if (payloadOffset >= tsSize) {
+            return false;
+        }
+        const size_t adaptLen = pkt188[payloadOffset];
+        payloadOffset += 1 + adaptLen;
+    }
+    if (payloadOffset + 3 > tsSize) {
+        return false;
+    }
+    uint8_t *pesHeader = pkt188 + payloadOffset;
+    if (pesHeader[0] != 0x00 || pesHeader[1] != 0x00 || pesHeader[2] != 0x01) {
+        return false;
+    }
+    return tsrRewritePESHeaderTimestamps(pesHeader, tsSize - payloadOffset, pts, dts);
 }
 
 bool tsrRewritePESHeaderTimestamps(uint8_t *pesHeader, size_t size, int64_t pts, int64_t dts) {
-    if (!pesHeader || size < PES_HEADER_SIZE || !rgyPESStreamHasOptionalHeader(pesHeader[3])
+    if (!pesHeader || size < PES_HEADER_SIZE
+        || pesHeader[0] != 0x00 || pesHeader[1] != 0x00 || pesHeader[2] != 0x01
+        || !rgyPESStreamHasOptionalHeader(pesHeader[3])
         || (pesHeader[6] & 0xc0) != 0x80) {
         return false;
     }
 
     const auto ptsFlag = (pesHeader[7] & 0x80) != 0;
     const auto dtsFlag = (pesHeader[7] & 0x40) != 0;
+    if (!ptsFlag && dtsFlag) {
+        return false;
+    }
     auto *field = pesHeader + PES_HEADER_SIZE;
-    const auto *const headerEnd = pesHeader + size;
+    const size_t pesHeaderDataLen = pesHeader[8];
+    const auto *const headerEnd = field + std::min<size_t>(pesHeaderDataLen, size - PES_HEADER_SIZE);
     uint8_t *ptsField = nullptr;
     uint8_t *dtsField = nullptr;
     if (ptsFlag) {
@@ -584,6 +604,10 @@ RGY_ERR TSRCutTimeline::load(const tstring& filename) {
         rangeLines.erase(rangeLines.begin());
     }
     if (!ranges.empty() && ranges.back().end == TSR_CUT_TRIM_MARK) {
+        if (ranges.back().start == TSR_CUT_TRIM_MARK) {
+            m_loadError = lineError(rangeLines.back(), _T("cut の start と end を同時に -1 にはできない"));
+            return RGY_ERR_INVALID_PARAM;
+        }
         tailTrimPTS = ranges.back().start;
         ranges.pop_back();
         rangeLines.pop_back();
