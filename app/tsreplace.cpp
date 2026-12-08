@@ -1352,11 +1352,13 @@ RGY_ERR TSReplace::close() {
     }
     m_queueOutput.reset();
 
-    m_fpTSIn.reset();
+    if (auto fp = m_fpTSIn.release(); fp != nullptr && fp != stdin) {
+        fclose(fp);
+    }
     if (auto fp = m_fpTSOut.release(); fp != nullptr) {
         // バッファに残ったデータはここで書き込まれるので、その結果も確認する
         const bool flushFailed = fflush(fp) != 0 || ferror(fp) != 0;
-        const bool closeFailed = fclose(fp) != 0;
+        const bool closeFailed = (fp != stdout && fp != stderr) ? (fclose(fp) != 0) : false;
         if ((flushFailed || closeFailed) && m_outputError.exchange(RGY_ERR_OUT_OF_RESOURCES) == RGY_ERR_NONE) {
             AddMessage(RGY_LOG_ERROR, _T("Failed to write output.\n"));
         }
@@ -2179,8 +2181,7 @@ RGY_ERR TSReplace::writeReplacedPCR(const uint64_t pcr) {
     pkt.packet.push_back((uint8_t)(pcr << 7) | 0x7e);
     pkt.packet.push_back(0);
     pkt.packet.resize((pkt.packet.size() / 188 + 1) * 188, 0xff);
-    writePacket(&pkt);
-    return RGY_ERR_NONE;
+    return writePacket(&pkt);
 }
 
 // 対象のサービスのみ出力する場合、PATも置き換える
@@ -2564,7 +2565,9 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
         }
         pkt.packet.insert(pkt.packet.end(), pes.begin() + i, pes.begin() + i + len);
         i += len;
-        writePacket(&pkt);
+        if (auto err = writePacket(&pkt); err != RGY_ERR_NONE) {
+            return err;
+        }
     }
     return RGY_ERR_NONE;
 }
@@ -3280,7 +3283,9 @@ RGY_ERR TSReplace::restruct() {
                                     tsPacketWriteOPCRBase(packet, mapToOutput(opcrBase));
                                 }
                             }
-                            writePacket(outputPacket);
+                            if (auto err = writePacket(outputPacket); err != RGY_ERR_NONE) {
+                                return err;
+                            }
                         }
                         if (isPES) {
                             if (auto err = writeCutPES(tspkt.get(), ret, validPTS); err != RGY_ERR_NONE) {
@@ -3291,12 +3296,16 @@ RGY_ERR TSReplace::restruct() {
                     }
                     case RGYTSPacketType::VID:
                         if (m_passthroughVideo) {
-                            writePacket(tspkt.get());
+                            if (auto err = writePacket(tspkt.get()); err != RGY_ERR_NONE) {
+                                return err;
+                            }
                             break;
                         }
                         // PCRが映像のストリームに含まれる場合は、別PIDで独立したPCRパケットを生成する
                         if (m_pcrPIDReplace && ret.pcr != TIMESTAMP_INVALID_VALUE && !isCutTimestamp(ret.pcr)) {
-                            writeReplacedPCR(mapToOutput(ret.pcr));
+                            if (auto err = writeReplacedPCR(mapToOutput(ret.pcr)); err != RGY_ERR_NONE) {
+                                return err;
+                            }
                         }
                         if (tspkt->header.PayloadStartFlag) {
                             if (acceptVideoDTS(ret.dts)) {
@@ -3337,7 +3346,9 @@ RGY_ERR TSReplace::restruct() {
                                 outputPkt = false;
                             }
                             if (outputPkt) {
-                                writePacket(tspkt.get());
+                                if (auto err = writePacket(tspkt.get()); err != RGY_ERR_NONE) {
+                                    return err;
+                                }
                             }
                         }
                         break;
@@ -3353,7 +3364,9 @@ RGY_ERR TSReplace::restruct() {
                     // timestamp を持たない SI packet は、直近の source clock でカット判定する。
                     // PCR が未確定なら安全側として出力する。
                     if (!cutMode() || curTimestamp == TIMESTAMP_INVALID_VALUE || !isCutTimestamp(curTimestamp)) {
-                        writePacket(tspkt.get());
+                        if (auto err = writePacket(tspkt.get()); err != RGY_ERR_NONE) {
+                            return err;
+                        }
                     }
                 }
             }
@@ -3806,7 +3819,7 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
         } else if (argv[i][0] == _T('-')) {
             if (argv[i][1] == _T('-')) {
                 option_name = &argv[i][2];
-            } else if (argv[i][2] == _T('\0')) {
+            } else if (argv[i][1] != _T('\0') && argv[i][2] == _T('\0')) {
                 option_name = cmd_short_opt_to_long(argv[i][1]);
             }
         }
@@ -3852,7 +3865,7 @@ int runTSReplaceCLI(const int argc, const TCHAR **argv) {
         } else if (strInput[i][0] == _T('-')) {
             if (strInput[i][1] == _T('-')) {
                 option_name = &strInput[i][2];
-            } else if (strInput[i][2] == _T('\0')) {
+            } else if (strInput[i][1] != _T('\0') && strInput[i][2] == _T('\0')) {
                 if (nullptr == (option_name = cmd_short_opt_to_long(strInput[i][1]))) {
                     _ftprintf(stderr, _T("Unknown option: \"%s\"\n"), strInput[i]);
                     return 1;
