@@ -420,7 +420,69 @@ static bool testExtendedPacketPayload() {
     return empty.payload() == nullptr;
 }
 
+static RGYTSPacket makePMTWithPCR(int pmtPid, int service, int pcrPid, int videoPid) {
+    return makePSIPacket(pmtPid, 0, makeSection(2, service, 0, {
+        static_cast<uint8_t>(0xe0 | (pcrPid >> 8)), static_cast<uint8_t>(pcrPid), 0xf0, 0x00,
+        0x02, static_cast<uint8_t>(0xe0 | (videoPid >> 8)), static_cast<uint8_t>(videoPid), 0xf0, 0x00 }));
+}
+
+static RGYTSPacket makePCRPacket(int pid, int64_t base) {
+    RGYTSPacket packet = {};
+    packet.packet.assign(188, 0xff);
+    packet.packet[0] = 0x47;
+    packet.packet[1] = static_cast<uint8_t>(pid >> 8);
+    packet.packet[2] = static_cast<uint8_t>(pid);
+    packet.packet[3] = 0x20; // adaptation only
+    packet.packet[4] = 183;
+    packet.packet[5] = 0x10; // PCR_flag
+    packet.packet[6] = static_cast<uint8_t>(base >> 25);
+    packet.packet[7] = static_cast<uint8_t>(base >> 17);
+    packet.packet[8] = static_cast<uint8_t>(base >> 9);
+    packet.packet[9] = static_cast<uint8_t>(base >> 1);
+    packet.packet[10] = static_cast<uint8_t>(((base & 1) << 7) | 0x7e);
+    packet.packet[11] = 0;
+    packet.header.Sync = 0x47;
+    packet.header.PID = static_cast<uint16_t>(pid);
+    packet.header.adaptation = 2;
+    packet.header.adaptionLength = 183;
+    return packet;
+}
+
+// PCR PIDを複数サービスで共有していても、対象サービスのPCRを追跡する。
+// 対象以外のサービスだけが使うPCR PIDでは、対象のPCRを更新しない。
+static bool testSharedPCRPid() {
+    for (const int target : { 101, 102 }) {
+        RGYTSDemuxer demuxer;
+        demuxer.init(nullptr, target);
+        const auto parse = [&demuxer](const RGYTSPacket& packet) { return demuxer.parse(&packet); };
+        parse(makePAT(0, { { 0x1f0, 101 }, { 0x1f1, 102 } }));
+        parse(makePMTWithPCR(0x1f0, 101, 0x101, 0x111));
+        parse(makePMTWithPCR(0x1f1, 102, 0x101, 0x121));
+        const auto expected = demuxer.pcr();
+        const auto [err, result] = parse(makePCRPacket(0x101, 900000));
+        if (err != RGY_ERR_NONE || result.type != RGYTSPacketType::PCR
+            || result.pcr == TIMESTAMP_INVALID_VALUE || demuxer.pcr() != result.pcr || demuxer.pcr() == expected) {
+            std::fprintf(stderr, "Shared PCR PID lost the target PCR (service %d): %lld\n", target, (long long)demuxer.pcr());
+            return false;
+        }
+    }
+    RGYTSDemuxer demuxer;
+    demuxer.init(nullptr, 102);
+    const auto parse = [&demuxer](const RGYTSPacket& packet) { return demuxer.parse(&packet); };
+    parse(makePAT(0, { { 0x1f0, 101 }, { 0x1f1, 102 } }));
+    parse(makePMTWithPCR(0x1f0, 101, 0x101, 0x111));
+    parse(makePMTWithPCR(0x1f1, 102, 0x102, 0x121));
+    const auto targetPCR = std::get<1>(parse(makePCRPacket(0x102, 900000))).pcr;
+    parse(makePCRPacket(0x101, 450000));
+    if (targetPCR == TIMESTAMP_INVALID_VALUE || demuxer.pcr() != targetPCR) {
+        std::fprintf(stderr, "Non-target PCR overwrote the target PCR: %lld\n", (long long)demuxer.pcr());
+        return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!testSharedPCRPid()) return 1;
     if (!testExtendedPacketPayload()) return 1;
     if (!testSyncAfterLongInvalidInput()) { std::fprintf(stderr, "Sync buffer grew or failed to recover\n"); return 1; }
     if (!testPESPayloadStart()) { std::fprintf(stderr, "Invalid PES timestamp selection\n"); return 1; }

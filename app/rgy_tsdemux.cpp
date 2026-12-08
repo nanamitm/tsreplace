@@ -738,7 +738,9 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         }
         if (packetHeader.PID == service->service.pidPcr) {
             const auto pcr = parsePCR(packetHeader, pkt->data());
-            if (pcr != TIMESTAMP_INVALID_VALUE && &service->service == m_targetService) {
+            // PCR PIDは複数のサービスで共有されることがあり、selectProgramFromPID()は
+            // 対象以外のサービスを返しうるので、対象サービス自身のPCR PIDと比較する。
+            if (pcr != TIMESTAMP_INVALID_VALUE && m_targetService && packetHeader.PID == m_targetService->pidPcr) {
                 m_pcr = pcr;
             }
             result.type = RGYTSPacketType::PCR;
