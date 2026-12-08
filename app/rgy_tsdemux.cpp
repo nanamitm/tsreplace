@@ -127,7 +127,7 @@ RGYTSDemuxer::RGYTSDemuxer() :
     m_programs(),
     m_retiredProgram(),
     m_targetService(nullptr),
-    m_pcr(-1) {
+    m_pcr(TIMESTAMP_INVALID_VALUE) {
 
 }
 
@@ -261,8 +261,8 @@ bool RGYTSDemuxer::parsePMT(RGYTSDemuxProgram *program, const RGYTS_PSI *psi) {
     auto& service = program->service;
     service.programNumber = (table[3] << 8) | table[4];
     service.pidPcr = ((table[8] & 0x1f) << 8) | table[9];
-    if (service.pidPcr == 0x1fff) {
-        m_pcr = -1;
+    if (service.pidPcr == 0x1fff && &service == m_targetService) {
+        m_pcr = TIMESTAMP_INVALID_VALUE;
     }
 
     const int lastAudio1Pid = service.aud0.stream.pid;
@@ -393,7 +393,8 @@ int64_t RGYTSDemuxer::parsePCR(const RGYTSPacketHeader& packetHeader, const uint
     int64_t pcr = TIMESTAMP_INVALID_VALUE;
     if (packetHeader.adaptation & 2) {
         const int adaptationLength = packet[4];
-        if (adaptationLength >= 6 && !!(packet[5] & 0x10)) {
+        const int maxAdaptLen = (packetHeader.adaptation & 1) ? 182 : 183;
+        if (adaptationLength >= 7 && adaptationLength <= maxAdaptLen && !!(packet[5] & 0x10)) {
             const int64_t PCR_base =
                   ((int64_t)packet[ 6] << 25)
                 | ((int64_t)packet[ 7] << 17)
@@ -473,7 +474,14 @@ RGYTSPESHeader RGYTSDemuxer::parsePESHeader(const uint8_t *ptr, size_t size) {
         } else {
             pes.dts = pes.pts;
         }
-        if (pes.ext_flag && ptr < headerEnd) {
+        int optionalSkip = 0;
+        if (pes.esrc_flag)                 optionalSkip += 6;
+        if (pes.es_rate_flag)              optionalSkip += 3;
+        if (pes.dsm_trick_mode)            optionalSkip += 1;
+        if (pes.additional_copy_info_flag) optionalSkip += 1;
+        if (pes.crc_flag)                  optionalSkip += 2;
+        if (pes.ext_flag && headerEnd - ptr > optionalSkip) {
+            ptr += optionalSkip;
             auto pes_ext = *ptr++;
             int skip = (pes_ext >> 4) & 0x0B;
             skip += skip & 0x09;
@@ -730,7 +738,9 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         }
         if (packetHeader.PID == service->service.pidPcr) {
             const auto pcr = parsePCR(packetHeader, pkt->data());
-            if (pcr != TIMESTAMP_INVALID_VALUE) {
+            // PCR PIDは複数のサービスで共有されることがあり、selectProgramFromPID()は
+            // 対象以外のサービスを返しうるので、対象サービス自身のPCR PIDと比較する。
+            if (pcr != TIMESTAMP_INVALID_VALUE && m_targetService && packetHeader.PID == m_targetService->pidPcr) {
                 m_pcr = pcr;
             }
             result.type = RGYTSPacketType::PCR;
@@ -758,7 +768,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         } else if (packetHeader.PID == service->service.aud0.stream.pid) {
             if (packetHeader.PayloadStartFlag) {
                 auto pes = parsePESHeader(*pkt);
-                AddMessage(RGY_LOG_TRACE, _T("  pid aud0 0x%04x, %lld\n"), service->service.vid.stream.pid, pes.pts);
+                AddMessage(RGY_LOG_TRACE, _T("  pid aud0 0x%04x, %lld\n"), service->service.aud0.stream.pid, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
@@ -772,7 +782,7 @@ std::tuple<RGY_ERR, RGYTSDemuxResult> RGYTSDemuxer::parse(const RGYTSPacket *pkt
         } else if (packetHeader.PID == service->service.cap.stream.pid) {
             if (packetHeader.PayloadStartFlag) {
                 auto pes = parsePESHeader(*pkt);
-                AddMessage(RGY_LOG_TRACE, _T("  pid cap  0x%04x, %lld\n"), service->service.vid.stream.pid, pes.pts);
+                AddMessage(RGY_LOG_TRACE, _T("  pid cap  0x%04x, %lld\n"), service->service.cap.stream.pid, pes.pts);
                 result.pts = pes.pts;
                 result.dts = pes.dts;
             }
@@ -808,6 +818,7 @@ RGY_ERR RGYTSPacketSplitter::init(std::shared_ptr<RGYLog> log) {
 
 void RGYTSPacketSplitter::parsePacketHeaderAdaption(RGYTSPacketHeader& pktHeader, const uint8_t *ptr) {
     if (pktHeader.adaptionLength > 0) {
+        const int adaptEnd = std::min(188, 5 + pktHeader.adaptionLength);
         uint8_t d5 = ptr[5];
         pktHeader.adapt.discontinuity          = d5 & 0x80;
         pktHeader.adapt.random_access          = d5 & 0x40;
@@ -826,8 +837,8 @@ void RGYTSPacketSplitter::parsePacketHeaderAdaption(RGYTSPacketHeader& pktHeader
         if (pktHeader.adapt.opcr_flag) {
             ipos += 6;
         }
-        if (pktHeader.adapt.splicing_point) {
-            pktHeader.adapt.splicing_countdown = ptr[ipos++];
+        if (pktHeader.adapt.splicing_point && ipos < adaptEnd) {
+            pktHeader.adapt.splicing_countdown = static_cast<int8_t>(ptr[ipos++]);
         }
     }
 }
@@ -837,7 +848,7 @@ RGYTSPacketHeader RGYTSPacketSplitter::parsePacketHeader(const uint8_t *ptr, con
     const uint16_t d12 = read16(ptr+1);
     const uint8_t  d3  = ptr[3];
 
-    RGYTSPacketHeader pktHeader;
+    RGYTSPacketHeader pktHeader = {};
     pktHeader.Sync             =  d0;
     pktHeader.TsErr            = (d12 >> 15) & 0x01;
     pktHeader.PayloadStartFlag = (d12 >> 14) & 0x01;
@@ -851,17 +862,17 @@ RGYTSPacketHeader RGYTSPacketSplitter::parsePacketHeader(const uint8_t *ptr, con
     pktHeader.adaptionLength   = 0;
 
     // 参考: https://vcbook.vtv.co.jp/pages/viewpage.action?pageId=1310821
-    if (pktHeader.adaptation & 0x01) { // has_payload
-        if (pktHeader.adaptation & 0x02) { // has_adaptation
-            pktHeader.adaptionLength = ptr[4];
-            if (pktHeader.adaptionLength <= 183) {
-                pktHeader.payloadSize = 183 - pktHeader.adaptionLength;
+    if (pktHeader.adaptation & 0x02) { // has_adaptation
+        const int adaptLen = ptr[4];
+        const int maxAdaptLen = (pktHeader.adaptation & 0x01) ? 182 : 183;
+        if (adaptLen <= maxAdaptLen) {
+            pktHeader.adaptionLength = adaptLen;
+            if (pktHeader.adaptation & 0x01) {
+                pktHeader.payloadSize = 183 - adaptLen;
             }
-        } else {
-            pktHeader.payloadSize = 184;
         }
-    } else if (pktHeader.adaptation & 0x02) { // has_adaptation
-        pktHeader.adaptionLength = ptr[4];
+    } else if (pktHeader.adaptation & 0x01) { // has_payload
+        pktHeader.payloadSize = 184;
     }
     parsePacketHeaderAdaption(pktHeader, ptr);
 
