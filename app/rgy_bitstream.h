@@ -395,7 +395,7 @@ public:
 static void write_av1_variable_bits(RGYBitWriter& writer, uint32_t value, uint32_t n) {
     uint32_t max = 1u << n;
 
-    if (value > max) {
+    if (value >= max) {
         uint32_t remaining = value;
 
         while (true) {
@@ -408,7 +408,7 @@ static void write_av1_variable_bits(RGYBitWriter& writer, uint32_t value, uint32
             writer.write(true); // read_more
 
             // Stop once the remaining can be written in N bits
-            if (remaining <= max) {
+            if (remaining < max) {
                 break;
             }
         }
