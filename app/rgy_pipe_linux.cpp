@@ -150,8 +150,10 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
     }
     m_phandle = fork();
     if (m_phandle < 0) {
+        m_phandle = 0;
         ::close(launch[0]);
         ::close(launch[1]);
+        close();
         return 1;
     }
 
@@ -162,11 +164,13 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
         char confirmed = 0;
         ssize_t received = 0;
         while ((received = read(launch[0], &confirmed, 1)) < 0 && errno == EINTR) {}
+        ::close(launch[0]);
         if (received != 1) _exit(127);
         signal(SIGPIPE, SIG_DFL); // 無視する設定はexec後も引き継がれるので、元に戻す
         if (m_pipe.stdIn.mode) {
             ::close(m_pipe.stdIn.h_write);
             dup2(m_pipe.stdIn.h_read, STDIN_FILENO);
+            if (m_pipe.stdIn.h_read != STDIN_FILENO) ::close(m_pipe.stdIn.h_read);
         }
         if (m_pipe.stdOut.mode) {
             ::close(m_pipe.stdOut.h_read);
@@ -174,7 +178,12 @@ int RGYPipeProcessLinux::run(const std::vector<tstring>& args, const TCHAR *exed
         }
         if (m_pipe.stdErr.mode) {
             ::close(m_pipe.stdErr.h_read);
-            dup2(m_pipe.stdErr.h_write, STDERR_FILENO);
+            const bool muxed = (m_pipe.stdErr.mode & (PIPE_MODE_ENABLE | PIPE_MODE_MUXED)) == (PIPE_MODE_ENABLE | PIPE_MODE_MUXED);
+            dup2((muxed && m_pipe.stdOut.mode) ? m_pipe.stdOut.h_write : m_pipe.stdErr.h_write, STDERR_FILENO);
+            if (m_pipe.stdErr.h_write != STDERR_FILENO) ::close(m_pipe.stdErr.h_write);
+        }
+        if (m_pipe.stdOut.mode && m_pipe.stdOut.h_write != STDOUT_FILENO && m_pipe.stdOut.h_write != STDERR_FILENO) {
+            ::close(m_pipe.stdOut.h_write);
         }
         execvp(pargs[0], (char *const *)pargs.data());
         _exit(127); // 親プロセスから複製されたstdioバッファを出力しない
@@ -316,7 +325,8 @@ int RGYPipeProcessLinux::stdInWrite(const std::vector<uint8_t>& buffer) {
 
 int RGYPipeProcessLinux::stdOutRead(std::vector<uint8_t>& buffer) {
     auto read_from_pipe = [&]() {
-        int pipe_read = (int)read(m_pipe.stdOut.h_read, m_stdOutBuffer.data(), m_stdOutBuffer.size());
+        ssize_t pipe_read = 0;
+        while ((pipe_read = read(m_pipe.stdOut.h_read, m_stdOutBuffer.data(), m_stdOutBuffer.size())) < 0 && errno == EINTR) {}
         if (pipe_read <= 0) return -1;
         buffer.insert(buffer.end(), m_stdOutBuffer.data(), m_stdOutBuffer.data() + pipe_read);
         return (int)pipe_read;
@@ -333,7 +343,8 @@ int RGYPipeProcessLinux::stdOutRead(std::vector<uint8_t>& buffer) {
 }
 int RGYPipeProcessLinux::stdErrRead(std::vector<uint8_t>& buffer) {
     auto read_from_pipe = [&]() {
-        int pipe_read = (int)read(m_pipe.stdErr.h_read, m_stdErrBuffer.data(), m_stdErrBuffer.size());
+        ssize_t pipe_read = 0;
+        while ((pipe_read = read(m_pipe.stdErr.h_read, m_stdErrBuffer.data(), m_stdErrBuffer.size())) < 0 && errno == EINTR) {}
         if (pipe_read <= 0) return -1;
         buffer.insert(buffer.end(), m_stdErrBuffer.data(), m_stdErrBuffer.data() + pipe_read);
         return (int)pipe_read;
@@ -409,7 +420,7 @@ tstring RGYPipeProcessLinux::getOutput() {
 }
 
 bool RGYPipeProcessLinux::processAlive() {
-    if (m_exited) {
+    if (m_exited || m_phandle <= 0) {
         return false;
     }
     int status = 0;
@@ -422,6 +433,9 @@ bool RGYPipeProcessLinux::processAlive() {
 }
 
 int RGYPipeProcessLinux::waitAndGetExitCode() {
+    if (m_phandle <= 0) {
+        return 1;
+    }
     if (!m_exited) {
         int status = 0;
         pid_t ret = 0;
@@ -437,20 +451,30 @@ int RGYPipeProcessLinux::waitAndGetExitCode() {
 }
 
 int RGYPipeProcessLinux::wait(uint32_t timeout) {
+    if (m_exited) {
+        return m_exitStatus;
+    }
+    if (m_phandle <= 0) {
+        return 0;
+    }
     int status = 0;
+    pid_t ret = 0;
     if (timeout == INFINITE) {
-        waitpid(m_phandle, &status, 0);
+        while ((ret = waitpid(m_phandle, &status, 0)) == -1 && errno == EINTR) {}
     } else if (timeout == 0) {
-        waitpid(m_phandle, &status, WNOHANG);
+        ret = waitpid(m_phandle, &status, WNOHANG);
     } else {
         struct timespec ts = { 0, 1000000 };
-        while (timeout > 0 && 0 == waitpid(m_phandle, &status, WNOHANG)) {
+        while (timeout > 0 && (ret = waitpid(m_phandle, &status, WNOHANG)) == 0) {
             nanosleep(&ts, nullptr);
             timeout--;
         }
     }
+    if (ret == m_phandle) {
+        m_exited = true;
+        m_exitStatus = status;
+    }
     return status;
-    
 }
 
 int RGYPipeProcessLinux::pid() const {

@@ -116,7 +116,9 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
     if (hidden)
         flag |= CREATE_NO_WINDOW;
 
-    int ret = (CreateProcess(NULL, (TCHAR *)cmd_line.c_str(), NULL, NULL, Inherit, flag, NULL, exedir, &si, &m_pi)) ? 0 : 1;
+    std::vector<TCHAR> cmdBuf(cmd_line.begin(), cmd_line.end());
+    cmdBuf.push_back(_T('\0'));
+    int ret = (CreateProcess(NULL, cmdBuf.data(), NULL, NULL, Inherit, flag, NULL, exedir, &si, &m_pi)) ? 0 : 1;
     if (!ret && (!AssignProcessToJobObject(m_job, m_pi.hProcess) || ResumeThread(m_pi.hThread) == static_cast<DWORD>(-1))) {
         TerminateProcess(m_pi.hProcess, 1);
         WaitForSingleObject(m_pi.hProcess, INFINITE);
@@ -127,7 +129,12 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
         CloseHandle(m_pipe.stdOut.h_write);
         m_pipe.stdOut.h_write = nullptr;
         if (ret) {
-            CloseHandle(m_pipe.stdOut.h_read);
+            if (m_pipe.stdOut.fp) {
+                fclose(m_pipe.stdOut.fp);
+                m_pipe.stdOut.fp = nullptr;
+            } else if (m_pipe.stdOut.h_read) {
+                CloseHandle(m_pipe.stdOut.h_read);
+            }
             m_pipe.stdOut.h_read = nullptr;
             m_pipe.stdOut.mode = PIPE_MODE_DISABLE;
         }
@@ -136,7 +143,12 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
         CloseHandle(m_pipe.stdErr.h_write);
         m_pipe.stdErr.h_write = nullptr;
         if (ret) {
-            CloseHandle(m_pipe.stdErr.h_read);
+            if (m_pipe.stdErr.fp) {
+                fclose(m_pipe.stdErr.fp);
+                m_pipe.stdErr.fp = nullptr;
+            } else if (m_pipe.stdErr.h_read) {
+                CloseHandle(m_pipe.stdErr.h_read);
+            }
             m_pipe.stdErr.h_read = nullptr;
             m_pipe.stdErr.mode = PIPE_MODE_DISABLE;
         }
@@ -145,7 +157,12 @@ int RGYPipeProcessWin::run(const tstring& cmd_line, const TCHAR *exedir, uint32_
         CloseHandle(m_pipe.stdIn.h_read);
         m_pipe.stdIn.h_read = nullptr;
         if (ret) {
-            CloseHandle(m_pipe.stdIn.h_write);
+            if (m_pipe.stdIn.fp) {
+                fclose(m_pipe.stdIn.fp);
+                m_pipe.stdIn.fp = nullptr;
+            } else if (m_pipe.stdIn.h_write) {
+                CloseHandle(m_pipe.stdIn.h_write);
+            }
             m_pipe.stdIn.h_write = nullptr;
             m_pipe.stdIn.mode = PIPE_MODE_DISABLE;
         }
