@@ -107,7 +107,8 @@ int wmain() {
         bad = values; bad.builtin = true; bad.threads = L"17"; invalid([&] { bad.save(); }, IDC_THREADS);
         bad = values; bad.builtin = true; bad.gop = L"0"; invalid([&] { bad.save(); }, IDC_GOP);
         bad = values; bad.builtin = true; bad.tsOptions = L"--cut-list cuts.txt"; invalid([&] { bad.save(); }, IDC_TS_OPTIONS);
-        bad = values; bad.encoderOptions = L"options\n[SET]"; invalid([&] { bad.save(); }, IDC_TS_OPTIONS);
+        bad = values; bad.tsOptions = L"options\n[SET]"; invalid([&] { bad.save(); }, IDC_TS_OPTIONS);
+        bad = values; bad.encoderOptions = L"options\n[SET]"; invalid([&] { bad.save(); }, IDC_ENCODER_OPTIONS);
         check(bytes(iniPath()) == original, "all validation failures preserve INI");
 
         // A sharing violation during replacement must also preserve the original.
