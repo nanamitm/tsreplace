@@ -466,7 +466,7 @@ void av_frame_deep_copy(AVFrame *copyFrame, const AVFrame *frame) {
 
 uniuqeRGYChannelLayout createChannelLayoutEmpty() {
 #if AV_CHANNEL_LAYOUT_STRUCT_AVAIL
-    auto ch_layout = uniuqeRGYChannelLayout(new RGYChannelLayout(), av_channel_layout_uninit);
+    auto ch_layout = uniuqeRGYChannelLayout(new RGYChannelLayout());
     return ch_layout;
 #else
     auto channel_layout = uniuqeRGYChannelLayout(new RGYChannelLayout);
@@ -701,7 +701,7 @@ tstring getTimestampString(int64_t ts, const AVRational& timebase) {
 uint32_t tagFromStr(std::string tagstr) {
     uint32_t tag = 0x00;
     for (size_t i = 0; i < std::min<size_t>(tagstr.length(), 4); i++) {
-        tag |= tagstr[i] << (i*8);
+        tag |= static_cast<uint32_t>(static_cast<uint8_t>(tagstr[i])) << (i * 8);
     }
     return tag;
 }
@@ -942,7 +942,8 @@ MAP_PAIR_0_1(csp, avpixfmt, AVPixelFormat, rgy, RGY_CSP, CSP_PIXFMT_RGY, AV_PIX_
 tstring getAVPixFmtIndex() {
     tstring mes;
     for (size_t i = 0; i < CSP_PIXFMT_RGY.size(); i++) {
-        mes += strsprintf(_T("%03d: %s\n"), (int)CSP_PIXFMT_RGY[i].first, av_get_pix_fmt_name(CSP_PIXFMT_RGY[i].first));
+        const char *fmtName = av_get_pix_fmt_name(CSP_PIXFMT_RGY[i].first);
+        mes += strsprintf(_T("%03d: %s\n"), (int)CSP_PIXFMT_RGY[i].first, char_to_tstring(fmtName ? fmtName : "unknown").c_str());
     }
     return mes;
 }
@@ -963,7 +964,7 @@ static const auto RGY_DISPOSITION_TO_AV = make_array<std::pair<tstring, uint32_t
     std::make_pair(_T("descriptions"),     AV_DISPOSITION_DESCRIPTIONS),
     std::make_pair(_T("dependent"),        AV_DISPOSITION_DEPENDENT),
     std::make_pair(_T("metadata"),         AV_DISPOSITION_METADATA),
-    std::make_pair(_T("copy"),             AV_DISPOSITION_DEFAULT),
+    std::make_pair(_T("copy"),             AV_DISPOSITION_COPY),
     std::make_pair(_T("unset"),            AV_DISPOSITION_UNSET)
 );
 

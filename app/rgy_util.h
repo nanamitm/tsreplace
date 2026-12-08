@@ -860,7 +860,7 @@ static inline size_t deleteCRLFSpace_at_End(WCHAR* str) {
     if (str == nullptr || wcslen(str) == 0) return 0;
     WCHAR* pw = str + wcslen(str) - 1;
     WCHAR* const qw = pw;
-    while ((*pw == L'\n' || *pw == L'\r' || *pw == L' ') && pw >= str) {
+    while (pw >= str && (*pw == L'\n' || *pw == L'\r' || *pw == L' ')) {
         *pw = L'\0';
         pw--;
     }
@@ -871,7 +871,7 @@ static inline size_t deleteCRLFSpace_at_End(char* str) {
     if (str == nullptr || strlen(str) == 0) return 0;
     char* pw = str + strlen(str) - 1;
     char* qw = pw;
-    while ((*pw == '\n' || *pw == '\r' || *pw == ' ') && pw >= str) {
+    while (pw >= str && (*pw == '\n' || *pw == '\r' || *pw == ' ')) {
         *pw = '\0';
         pw--;
     }
@@ -901,22 +901,32 @@ static size_t get_intlen(int i) {
 //文字列の置換に必要な領域を計算する
 static size_t calc_replace_mem_required(char *str, const char *old_str, const char *new_str) {
     size_t size = strlen(str) + 1;
-    const int move_len = (int)(strlen(new_str) - strlen(old_str));
+    const size_t old_len = strlen(old_str);
+    if (old_len == 0)
+        return size;
+    const int move_len = (int)(strlen(new_str) - old_len);
     if (move_len <= 0)
         return size;
     char *p = str;
-    while ((p = strstr(p, old_str)) != nullptr)
+    while ((p = strstr(p, old_str)) != nullptr) {
         size += move_len;
+        p += old_len;
+    }
     return size;
 }
 static size_t calc_replace_mem_required(WCHAR *str, const WCHAR *old_str, const WCHAR *new_str) {
     size_t size = wcslen(str) + 1;
-    const int move_len = (int)(wcslen(new_str) - wcslen(old_str));
+    const size_t old_len = wcslen(old_str);
+    if (old_len == 0)
+        return size;
+    const int move_len = (int)(wcslen(new_str) - old_len);
     if (move_len <= 0)
         return size;
     WCHAR *p = str;
-    while ((p = wcsstr(p, old_str)) != nullptr)
+    while ((p = wcsstr(p, old_str)) != nullptr) {
         size += move_len;
+        p += old_len;
+    }
     return size;
 }
 static inline void insert(char *str, size_t nSize, const char *target_str, const char *new_str) {
@@ -946,10 +956,11 @@ static inline int replace(char *str, size_t nSize, const char *old_str, const ch
             if (move_len) {
                 if (fin + move_len > limit)
                     break;
-                memmove((c = p + new_len), p + old_len, (fin - (p + old_len)) * sizeof(str[0]));
+                memmove(p + new_len, p + old_len, (fin - (p + old_len)) * sizeof(str[0]));
                 fin += move_len;
             }
             memcpy(p, new_str, new_len * sizeof(str[0]));
+            c = p + new_len;
             count++;
         }
     }
@@ -969,10 +980,11 @@ static inline int replace(WCHAR *str, size_t nSize, const WCHAR *old_str, const 
             if (move_len) {
                 if (fin + move_len > limit)
                     break;
-                memmove((c = p + new_len), p + old_len, (fin - (p + old_len)) * sizeof(str[0]));
+                memmove(p + new_len, p + old_len, (fin - (p + old_len)) * sizeof(str[0]));
                 fin += move_len;
             }
             memcpy(p, new_str, new_len * sizeof(str[0]));
+            c = p + new_len;
             count++;
         }
     }
