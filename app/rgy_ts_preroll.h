@@ -100,18 +100,36 @@ inline std::vector<uint8_t> tsrMakeStartupPreroll(
     const size_t tableBytes = pat.packets.size() + pmt.packets.size();
     result.reserve(repetitions * (tableBytes + 188) + 256 * 188);
     for (int repetition = 0; repetition < repetitions; repetition++) {
+        const auto pcr = (firstPCR - (repetitions - repetition) * int64_t(1800)) & ((int64_t(1) << 33) - 1);
+        uint8_t lastPmtCC = clockCounter;
         for (const auto *table : {&pat, &pmt}) {
             const auto start = result.size();
             result.insert(result.end(), table->packets.begin(), table->packets.end());
             const int packetCount = int(table->packets.size() / 188);
             for (int i = 0; i < packetCount; i++) {
-                auto& cc = result[start + i * 188 + 3];
+                auto *pkt = result.data() + start + i * 188;
+                auto& cc = pkt[3];
                 // 繰り返し数によらず、元の出力の最初のパケットへCCを連続させる。
                 // 共有PIDでは、使うPMTより前に他のprogramのPMTが出力されていることがある。
-                cc = (cc & 0xf0) | ((table->firstCC + i + (repetition - repetitions) * packetCount) & 0x0f);
+                const uint8_t nextCC = uint8_t((table->firstCC + i + (repetition - repetitions) * packetCount) & 0x0f);
+                cc = (cc & 0xf0) | nextCC;
+                if (table == &pmt) {
+                    lastPmtCC = nextCC;
+                    // PMT PID == PCR PID で元PMTパケットにPCRが含まれる場合は、プリロール時刻へ更新して逆行を防ぐ。
+                    if (pcrPID == pmtPID && ((pkt[3] >> 4) & 2) && pkt[4] >= 7 && pkt[4] <= 182 && (pkt[5] & 0x10)) {
+                        pkt[6] = uint8_t(pcr >> 25);
+                        pkt[7] = uint8_t(pcr >> 17);
+                        pkt[8] = uint8_t(pcr >> 9);
+                        pkt[9] = uint8_t(pcr >> 1);
+                        pkt[10] = (pkt[10] & 0x7f) | uint8_t(pcr << 7);
+                    }
+                }
             }
         }
-        const auto pcr = (firstPCR - (repetitions - repetition) * int64_t(1800)) & ((int64_t(1) << 33) - 1);
+        if (pcrPID == pmtPID) {
+            // adaptation-onlyパケットは直前のPMTパケットと同じCCにして不連続を防ぐ。
+            clock[3] = 0x20 | lastPmtCC;
+        }
         clock[6] = uint8_t(pcr >> 25);
         clock[7] = uint8_t(pcr >> 17);
         clock[8] = uint8_t(pcr >> 9);
