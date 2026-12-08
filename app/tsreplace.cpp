@@ -2491,9 +2491,6 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
 
     // 末尾境界以降の参照フレームも、境界前のBフレームの復号に必要なためPTSでは除外しない。
 
-    // 最後に出力した置換映像のPTSを記録 (EOF時の終了しきい値計算用)
-    m_lastReplaceVidPTSOut = pts;
-
     const int add_aud_len = (addAud) ? ((replaceToHEVC) ? 7 : 6) : 0;
     const  uint8_t *header = nullptr;
     int add_header_len = 0;
@@ -2507,6 +2504,10 @@ RGY_ERR TSReplace::writeReplacedVideo(AVPacket *avpkt) {
 
     if (avpkt->size <= 0) {
         return RGY_ERR_NONE;
+    }
+    // 最後に出力した置換映像の最大PTSを記録 (Bフレーム順不同を考慮しEOF時の終了しきい値計算用)
+    if (m_lastReplaceVidPTSOut == TIMESTAMP_INVALID_VALUE || pts > m_lastReplaceVidPTSOut) {
+        m_lastReplaceVidPTSOut = pts;
     }
     // ヘッダが1パケットに収まらないこともあるので、PES全体を組み立ててからTSパケットに分割する
     static const uint8_t PES_START_CODE[3] = { 0x00, 0x00, 0x01 };
@@ -2674,15 +2675,17 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
     AddMessage(RGY_LOG_DEBUG, _T("Start to get PAT/PMT.\n"));
 
     // まずPAT/PMTを読み込む
+    size_t parsedIdx = 0;
     while (!pat || !service) {
-        if (tsPackets.empty() || !pat || !service) {
+        if (parsedIdx >= tsPackets.size()) {
             auto err = readTS(tsPackets);
             if (err != RGY_ERR_NONE) {
                 return err;
             }
         }
 
-        for (auto& tspkt : tsPackets) {
+        for (; parsedIdx < tsPackets.size(); parsedIdx++) {
+            auto& tspkt = tsPackets[parsedIdx];
             auto parsed_ret = m_demuxer->parse(tspkt.get());
             const auto err = std::get<0>(parsed_ret);
             if (err != RGY_ERR_NONE) {
@@ -2736,9 +2739,9 @@ RGY_ERR TSReplace::initDemuxer(std::vector<uniqueRGYTSPacket>& tsPackets) {
         return sts;
     }
     // ffmpegは負で返すことがあるので、計算を統一するため正にしなす
-    if (m_vidFirstPacketPTS < 0) m_vidFirstPacketPTS += WRAP_AROUND_VALUE;
-    if (m_vidFirstFramePTS  < 0) m_vidFirstFramePTS  += WRAP_AROUND_VALUE;
-    if (m_vidFirstKeyPTS    < 0) m_vidFirstKeyPTS    += WRAP_AROUND_VALUE;
+    if (m_vidFirstPacketPTS != TIMESTAMP_INVALID_VALUE && m_vidFirstPacketPTS < 0) m_vidFirstPacketPTS += WRAP_AROUND_VALUE;
+    if (m_vidFirstFramePTS  != TIMESTAMP_INVALID_VALUE && m_vidFirstFramePTS  < 0) m_vidFirstFramePTS  += WRAP_AROUND_VALUE;
+    if (m_vidFirstKeyPTS    != TIMESTAMP_INVALID_VALUE && m_vidFirstKeyPTS    < 0) m_vidFirstKeyPTS    += WRAP_AROUND_VALUE;
     // 出力開始点の計算
     // 先頭トリム指定時はその絶対PTSをそのまま使う。未指定なら従来通り(最初に時刻を取得できたパケット + replace-delay)。
     m_startTimestampSrc = (headTrimPTS() != TIMESTAMP_INVALID_VALUE)
@@ -3259,7 +3262,7 @@ RGY_ERR TSReplace::restruct() {
                             }
                         }
                         m_pcr = pcr;
-                        if (pat) {
+                        if (!tailTrimReached && pat) {
                             if (auto err = writeReplacedVideo(); (err != RGY_ERR_NONE && err != RGY_ERR_MORE_DATA)) {
                                 return err;
                             }
@@ -3267,11 +3270,11 @@ RGY_ERR TSReplace::restruct() {
                         // PCRが音声などのPIDに含まれる場合は、PCRとPESを別々にカットする
                         RGYTSPacket pcrPacket = {};
                         const auto isPES = isCutPES(tspkt->header.PID);
-                        if (isPES) {
+                        if (!tailTrimReached && isPES) {
                             tsrExtractPCRPacket(tspkt->packet.data(), pcrPacket.packet);
                         }
                         auto outputPacket = isPES ? &pcrPacket : tspkt.get();
-                        if (!isCutTimestamp(pcr) && outputPacket->datasize() > 0) {
+                        if (!tailTrimReached && !isCutTimestamp(pcr) && outputPacket->datasize() > 0) {
                             if (cutMode()) {
                                 auto *packet = outputPacket->packet.data();
                                 const auto pcrBase = tsPacketReadPCRBase(packet);
