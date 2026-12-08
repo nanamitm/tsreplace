@@ -60,6 +60,7 @@ struct Pipeline {
     int width = 0, height = 0;
     int inputWidth = 0, inputHeight = 0, inputFormat = -1;
     AVRational inputAspect{1, 1};
+    AVColorRange inputColorRange = AVCOL_RANGE_UNSPECIFIED;
     int64_t lastPTS = AV_NOPTS_VALUE, skippedPTS = AV_NOPTS_VALUE;
     uint64_t damagedCount = 0, skippedCount = 0;
     bool headerWritten = false;
@@ -167,6 +168,7 @@ struct Pipeline {
         avfilter_graph_free(&graph);
         source = sink = nullptr;
         inputWidth = frame->width; inputHeight = frame->height; inputFormat = frame->format; inputAspect = pixelAspect(frame);
+        inputColorRange = frame->color_range;
         graph = avfilter_graph_alloc();
         if (!graph) throw std::bad_alloc();
         graph->nb_threads = threadCount();
@@ -389,55 +391,83 @@ struct Pipeline {
             encoder->rc_max_rate = encoder->bit_rate * 2;
             encoder->rc_buffer_size = static_cast<int>(std::min<int64_t>(encoder->bit_rate * 2, INT_MAX));
         }
+        auto setOpt = [&](const char* key, const char* val) {
+            return av_opt_set(encoder->priv_data, key, val, 0);
+        };
+        auto setOptInt = [&](const char* key, int64_t val) {
+            return av_opt_set_int(encoder->priv_data, key, val, 0);
+        };
+        int optResult = 0;
         if (backend == BuiltinBackend::Nvenc) {
-            verify(av_opt_set(encoder->priv_data, "preset", "p5", 0), "set NVENC preset");
-            verify(av_opt_set(encoder->priv_data, "tune", "hq", 0), "set NVENC tuning");
-            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set NVENC profile");
-            verify(av_opt_set(encoder->priv_data, "rc", "vbr", 0), "set NVENC rate control");
-            verify(av_opt_set_int(encoder->priv_data, "spatial-aq", 1, 0), "set NVENC adaptive quantization");
+            if ((optResult = setOpt("preset", "p5")) < 0 ||
+                (optResult = setOpt("tune", "hq")) < 0 ||
+                (optResult = setOpt("profile", "high")) < 0 ||
+                (optResult = setOpt("rc", "vbr")) < 0 ||
+                (optResult = setOptInt("spatial-aq", 1)) < 0) {
+                avcodec_free_context(&encoder);
+                return optResult;
+            }
         } else if (backend == BuiltinBackend::Amf) {
             // The driver picks its own value for everything that is not set, depending on the GPU generation.
-            verify(av_opt_set(encoder->priv_data, "usage", "transcoding", 0), "set AMF usage");
-            verify(av_opt_set(encoder->priv_data, "quality", "quality", 0), "set AMF quality");
-            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set AMF profile");
-            verify(av_opt_set(encoder->priv_data, "rc", "vbr_peak", 0), "set AMF rate control");
-            verify(av_opt_set_int(encoder->priv_data, "vbaq", 1, 0), "set AMF adaptive quantization");
-            verify(av_opt_set_int(encoder->priv_data, "frame_skipping", 0, 0), "disable AMF frame skipping");
-            verify(av_opt_set_int(encoder->priv_data, "filler_data", 0, 0), "disable AMF filler data");
-            // FFmpeg ignores AVCodecContext::max_b_frames for AMF.
-            verify(av_opt_set_int(encoder->priv_data, "bf", 0, 0), "disable AMF B-frames");
+            if ((optResult = setOpt("usage", "transcoding")) < 0 ||
+                (optResult = setOpt("quality", "quality")) < 0 ||
+                (optResult = setOpt("profile", "high")) < 0 ||
+                (optResult = setOpt("rc", "vbr_peak")) < 0 ||
+                (optResult = setOptInt("vbaq", 1)) < 0 ||
+                (optResult = setOptInt("frame_skipping", 0)) < 0 ||
+                (optResult = setOptInt("filler_data", 0)) < 0 ||
+                // FFmpeg ignores AVCodecContext::max_b_frames for AMF.
+                (optResult = setOptInt("bf", 0)) < 0) {
+                avcodec_free_context(&encoder);
+                return optResult;
+            }
         } else if (backend == BuiltinBackend::Qsv) {
             // Frames in system memory: FFmpeg opens its own session on the Intel GPU and uploads them.
             // A bit rate with a higher maximum selects VBR.
             encoder->pix_fmt = AV_PIX_FMT_NV12;
-            verify(av_opt_set(encoder->priv_data, "preset", "medium", 0), "set QSV preset");
-            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set QSV profile");
-            // Key frames at fixed distances, as the other encoders make them.
-            verify(av_opt_set_int(encoder->priv_data, "adaptive_i", 0, 0), "disable QSV adaptive I-frames");
-            verify(av_opt_set_int(encoder->priv_data, "adaptive_b", 0, 0), "disable QSV adaptive B-frames");
+            if ((optResult = setOpt("preset", "medium")) < 0 ||
+                (optResult = setOpt("profile", "high")) < 0 ||
+                // Key frames at fixed distances, as the other encoders make them.
+                (optResult = setOptInt("adaptive_i", 0)) < 0 ||
+                (optResult = setOptInt("adaptive_b", 0)) < 0) {
+                avcodec_free_context(&encoder);
+                return optResult;
+            }
         } else if (backend == BuiltinBackend::Vaapi) {
             encoder->pix_fmt = AV_PIX_FMT_VAAPI;
             encoder->hw_frames_ctx = av_buffer_ref(surfaces);
-            if (!encoder->hw_frames_ctx) throw std::bad_alloc();
-            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set VAAPI profile");
-            // Without this, FFmpeg may choose a constant quality that ignores the bit rate.
-            verify(av_opt_set(encoder->priv_data, "rc_mode", "VBR", 0), "set VAAPI rate control");
+            if (!encoder->hw_frames_ctx) {
+                avcodec_free_context(&encoder);
+                throw std::bad_alloc();
+            }
+            if ((optResult = setOpt("profile", "high")) < 0 ||
+                // Without this, FFmpeg may choose a constant quality that ignores the bit rate.
+                (optResult = setOpt("rc_mode", "VBR")) < 0) {
+                avcodec_free_context(&encoder);
+                return optResult;
+            }
         } else if (x264) {
             encoder->thread_count = threadCount();
             encoder->rc_max_rate = encoder->bit_rate * 2;
             encoder->rc_buffer_size = static_cast<int>(std::min<int64_t>(encoder->bit_rate * 2, INT_MAX));
-            verify(av_opt_set(encoder->priv_data, "preset", "veryfast", 0), "set x264 preset");
-            verify(av_opt_set(encoder->priv_data, "profile", "high", 0), "set x264 profile");
-            // Key frames at fixed distances, as the other encoders make them.
-            verify(av_opt_set_int(encoder->priv_data, "sc_threshold", 0, 0), "disable x264 scene detection");
+            if ((optResult = setOpt("preset", "veryfast")) < 0 ||
+                (optResult = setOpt("profile", "high")) < 0 ||
+                // Key frames at fixed distances, as the other encoders make them.
+                (optResult = setOptInt("sc_threshold", 0)) < 0) {
+                avcodec_free_context(&encoder);
+                return optResult;
+            }
         } else {
             encoder->profile = AV_PROFILE_H264_MAIN;
             encoder->thread_count = threadCount();
             // OpenH264 only runs in parallel across slices, on at most four threads. A single slice
             // uses one core, which is too slow to encode 1440x1080 broadcasts in real time.
             encoder->slices = std::min({threadCount(), 4, std::max(1, height / 16)});
-            verify(av_opt_set(encoder->priv_data, "rc_mode", "bitrate", 0), "set bitrate control");
-            verify(av_opt_set_int(encoder->priv_data, "allow_skip_frames", 0, 0), "disable frame skipping");
+            if ((optResult = setOpt("rc_mode", "bitrate")) < 0 ||
+                (optResult = setOptInt("allow_skip_frames", 0)) < 0) {
+                avcodec_free_context(&encoder);
+                return optResult;
+            }
         }
         const int result = avcodec_open2(encoder, codec, nullptr);
         if (result < 0) avcodec_free_context(&encoder);
@@ -516,7 +546,7 @@ struct Pipeline {
             lastPTS = frame->pts;
             if (!encoder) prepareOutput();
             else if (frame->width != inputWidth || frame->height != inputHeight || frame->format != inputFormat ||
-                av_cmp_q(pixelAspect(frame), inputAspect) != 0) {
+                av_cmp_q(pixelAspect(frame), inputAspect) != 0 || frame->color_range != inputColorRange) {
                 log("Input video changed: " + std::to_string(inputWidth) + "x" + std::to_string(inputHeight) + " -> " +
                     std::to_string(frame->width) + "x" + std::to_string(frame->height) + "; output stays " +
                     std::to_string(width) + "x" + std::to_string(height));

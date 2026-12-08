@@ -72,12 +72,17 @@ inline void parseTsOptions(const NativeString& options, bool useBuiltin, Builtin
             arg == TSR_T("-e") || arg == TSR_T("--encoder") || arg == TSR_T("-r") || arg == TSR_T("--replace")) invalid = true;
         if (useBuiltin && (arg == TSR_T("--cut-list") || arg == TSR_T("--replace-delay") || arg == TSR_T("--end-at-replace-eof"))) invalid = true;
         if ((arg == TSR_T("--service") || arg == TSR_T("-s")) && i + 1 < args.size()) {
-            const auto& value = args[i + 1];
+            const auto& value = args[++i];
             size_t used = 0;
-            long number = 0;
-            try { number = std::stol(value, &used, value.rfind(TSR_T("0x"), 0) == 0 || value.rfind(TSR_T("0X"), 0) == 0 ? 16 : 10); } catch (const std::exception&) {}
-            if (number > 0 && number <= 65535)
-                builtin.service = used < value.size() ? -static_cast<int>(number) : static_cast<int>(number);
+            long number = -1;
+            const bool hex = value.rfind(TSR_T("0x"), 0) == 0 || value.rfind(TSR_T("0X"), 0) == 0;
+            try { number = std::stol(value, &used, hex ? 16 : 10); } catch (const std::exception&) {}
+            if (number == 0 && used == value.size()) {
+                builtin.service = 0;
+            } else if (number > 0 && number <= 65535) {
+                if (used == value.size()) builtin.service = static_cast<int>(number);
+                else if (!hex) builtin.service = -static_cast<int>(number);
+            }
         }
     }
     if (invalid) throw std::runtime_error("reserved option");
